@@ -1,0 +1,8 @@
+# STAND-IN DATA generated from dits-portable calibration (margin removed). NOT measurements. Replace with your CSV.
+throttle_pct,rpm,thrust_N,torque_Nm
+30,3675,14.938,0.3041
+40,4857,26.094,0.5312
+50,6017,40.038,0.8150
+60,7155,56.615,1.1525
+70,8273,75.685,1.5407
+80,9371,97.119,1.9771

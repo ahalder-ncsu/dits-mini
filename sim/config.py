@@ -1,0 +1,86 @@
+"""Load an aircraft input file, check it, and add derived values."""
+import hashlib
+import runpy
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+from . import rotor_fit
+from .environment import density
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_AIRCRAFT = ROOT / "aircraft" / "goaero_25kg.py"
+
+
+def load(path=DEFAULT_AIRCRAFT, **overrides):
+    path = Path(path).resolve()
+    values = {k: v for k, v in runpy.run_path(str(path)).items() if k.isupper()}
+    values.update(overrides)
+    c = SimpleNamespace(**values)
+
+    for name in ("HUB_X", "HUB_Y", "ROTOR_DIR", "ESC_SCALE", "OCV_POLY"):
+        setattr(c, name, np.array(getattr(c, name), dtype=float))
+    c.N = len(c.HUB_X)
+    if not (len(c.HUB_Y) == len(c.ROTOR_DIR) == len(c.ESC_SCALE) == c.N):
+        raise ValueError("HUB_X, HUB_Y, ROTOR_DIR and ESC_SCALE must have the same length")
+    if c.MASS <= 0 or min(c.IXX, c.IYY, c.IZZ) <= 0:
+        raise ValueError("mass and inertia must be positive")
+
+    c.R = c.ROTOR_DIAMETER / 2
+    c.DISK_AREA = np.pi * c.R ** 2
+    c.CHORD = c.R / c.ASPECT_RATIO
+    c.SIGMA = c.N_BLADES * c.CHORD / (np.pi * c.R)
+    c.THETA75 = rotor_fit.theta75(c.PITCH_INCH, c.ROTOR_DIAMETER)
+    c.I_ROTOR = c.N_BLADES / 3 * c.BLADE_MASS * c.R ** 2
+
+    csv_path = path.parent / c.STAND_CSV
+    _, rpm, thrust, torque = rotor_fit.read_stand(csv_path, c.STAND_THROTTLE_PCT)
+    rho_test = c.STAND_PRESSURE_PA / (287.05 * (c.STAND_TEMP_C + 273.15))
+    c.FIT = rotor_fit.fit(rpm, thrust, torque, c.R, c.THETA75, c.SIGMA, c.CLA, c.INDUCED_FACTOR, rho_test)
+    c.CL0, c.CD0 = c.FIT["cl0"], c.FIT["cd0"]
+    c.STAND_IS_PLACEHOLDER = "STAND-IN" in csv_path.read_text(encoding="utf-8-sig")
+
+    c.KE = 60.0 / (2 * np.pi * c.KV_RPM_PER_V)
+    c.KT = c.KE
+    c.V_FULL = c.N_SERIES * c.CELL_V_MAX
+    c.RM = c.V_FULL * (1 - c.ETA_MOTOR) / c.MOTOR_I_MAX
+    c.V_NOM = c.N_SERIES * c.CELL_V_NOM
+    c.V_MIN = c.N_SERIES * c.CELL_V_MIN
+    c.BATT_CAP_AH = c.PACK_ENERGY_WH_PER_KG * c.PACK_MASS / c.V_NOM
+    c.BATT_I_MAX = c.C_RATE * c.BATT_CAP_AH
+    c.OMEGA_TIP_LIMIT = c.TIP_MACH_LIMIT * c.SPEED_OF_SOUND / c.R
+    c.OMEGA_LOW = c.LOW_RPM * 2 * np.pi / 60
+    # depth of discharge at full, nominal and empty cell voltage
+    soc = np.linspace(0, 1, 10001)
+    ocv = np.polyval(c.OCV_POLY, soc)
+    if np.any(np.diff(ocv) <= 0) or not ocv[0] <= c.CELL_V_MIN < c.CELL_V_MAX <= ocv[-1]:
+        raise ValueError("cell voltage window must lie on the rising part of OCV_POLY")
+    dod = lambda volts: float(1 - np.interp(volts, ocv, soc))
+    c.DOD_FULL, c.DOD_END = dod(c.CELL_V_MAX), dod(c.CELL_V_MIN)
+    c.DOD_NOM = dod(np.clip(c.CELL_V_NOM, c.CELL_V_MIN, c.CELL_V_MAX))
+    c.DRAG_AREA = np.array([np.ptp(c.HUB_Y) * c.FUSELAGE_HEIGHT,   # Ax: hub width x height
+                            np.ptp(c.HUB_X) * c.FUSELAGE_HEIGHT,   # Ay: hub length x height
+                            np.ptp(c.HUB_X) * np.ptp(c.HUB_Y)])    # Az: hub rectangle
+    c.DRAG_CD = np.array([c.CD_X, c.CD_Y, c.CD_Z])
+    c.TILT_MAX = np.radians(c.TILT_MAX_DEG)
+    c.RHO = density(c.FIELD_ELEVATION_M, c.SEA_LEVEL_DENSITY, c.SEA_LEVEL_TEMP_C, c.GRAVITY)
+
+    # hover a, b at field density (T = a w^2, Q = b w^2): used by the mixer
+    ct, cp = rotor_fit.static_coeffs(c.CL0, c.CD0, c.THETA75, c.SIGMA, c.CLA, c.INDUCED_FACTOR)
+    c.CT_HOVER, c.CP_HOVER = ct, cp
+    c.HOVER_A = np.full(c.N, ct * c.RHO * c.DISK_AREA * c.R ** 2)
+    c.HOVER_B = np.full(c.N, cp * c.RHO * c.DISK_AREA * c.R ** 3)
+
+    # highest rotor speed the drive can hold at full voltage
+    lo, hi = np.zeros(c.N), np.full(c.N, c.OMEGA_TIP_LIMIT)
+    limit = min(c.ESC_I_MAX, c.BATT_I_MAX / c.N)
+    for _ in range(40):
+        w = 0.5 * (lo + hi)
+        i = c.MOTOR_I_IDLE * np.tanh(w / 5) + c.HOVER_B * w * w / c.KT
+        vm = c.KE * w + c.RM * i
+        ok = (vm <= c.V_FULL) & (i <= c.MOTOR_I_MAX) & (vm * i / (c.V_FULL * c.ETA_ESC) <= limit)
+        lo, hi = np.where(ok, w, lo), np.where(ok, hi, w)
+    c.OMEGA_MAX = float(lo.min())
+
+    c.HASH = hashlib.sha256(repr(sorted((k, str(v)) for k, v in values.items())).encode()
+                            + csv_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
+    return c

@@ -1,0 +1,8 @@
+numpy>=1.26
+scipy>=1.11
+matplotlib>=3.8
+viser==1.1.1
+imageio[ffmpeg]>=2.34
+pynput>=1.7
+pygame-ce>=2.4
+pytest>=8
