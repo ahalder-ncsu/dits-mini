@@ -15,6 +15,7 @@ def test_controller_matches_repo(c, run):
     cc = copy.copy(c)
     cc.YAW_ZERO_COMPENSATION = False                 # not in the repo
     cc.ROTOR_SPINUP_TORQUE = False
+    cc.V_AUTOLAND = 0.0                              # not in the repo
     cc.HOVER_A, cc.HOVER_B, cc.OMEGA_MAX = GOLD["HOVER_A"], GOLD["HOVER_B"], float(GOLD["OMEGA_MAX"])
     g = {k: (GOLD["gain_" + k] if GOLD["gain_" + k].ndim else float(GOLD["gain_" + k])) for k in KEYS}
     ctrl = Controller(cc, g)
@@ -31,5 +32,5 @@ def test_mixer_delivers_wrench(c):
 
 @pytest.mark.parametrize("name", list(missions.MISSIONS))
 def test_mission(c, gains, name):
-    log = missions.run(c, gains, name, level="off", steady=[0, 0, 0])
-    assert all(missions.check(c, name, log).values()), missions.check(c, name, log)
+    log = missions.run(c, gains, name, intensity_pct=0.0 if name != "M13" else None)
+    assert all(missions.check(c, name, log).values()), (missions.check(c, name, log), missions.metrics(c, name, log))

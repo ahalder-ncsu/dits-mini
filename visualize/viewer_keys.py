@@ -1,12 +1,15 @@
-"""Stop the Viser page from moving its camera with the flight keys.
+"""Prevent Viser's browser camera shortcuts from hijacking flight keys.
 
-Viser has no setting for this, so we serve a copy of its page with a small script added. The
-installed package is not modified. Written for viser 1.1.1 (pinned in requirements.txt).
-Python still reads the keys for flying, because it gets them from the operating system."""
+Serves a patched copy of Viser's index.html (written for viser 1.1.1) without
+modifying the installed package; OS-level key presses are still captured by input_devices.py.
+"""
 import tempfile
 from pathlib import Path
 import viser
 
+# ---------------------------------------------------------------------------
+# Task 1: Inject Browser Key-Blocker Script
+# ---------------------------------------------------------------------------
 SCRIPT = """<script>
 (() => {
   const keys = new Set(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight",
@@ -23,8 +26,11 @@ SCRIPT = """<script>
 </script>"""
 
 
+# ---------------------------------------------------------------------------
+# Task 2: Launch ViserServer with Patched Static Root
+# ---------------------------------------------------------------------------
 def start_server(port):
-    """A ViserServer whose page ignores the flight keys."""
+    """Start a ViserServer whose browser page ignores flight-control keys."""
     source = Path(viser.__file__).parent / "client" / "build" / "index.html"
     folder = Path(tempfile.mkdtemp(prefix="dits_viewer_"))
     page = source.read_text(encoding="utf-8").replace("<head>", "<head>" + SCRIPT, 1)

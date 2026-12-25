@@ -1,9 +1,11 @@
-"""Held-key and joystick input read by Python itself (Viser does not report these).
-Returns commands in -1..1: forward, right, up, yaw, plus button presses."""
+"""Held-key and gamepad input capture (Viser does not report held flight keys).
+
+Returns normalized commands in [-1, 1] for forward, right, up, yaw, plus arm/reset events.
+"""
 import os
 import sys
 
-# (axis index, sign) for an Xbox-style pad. Edit these if your stick behaves differently.
+# Axis mapping (axis_index, sign) for an Xbox-style controller
 if sys.platform.startswith("win"):
     AXES = {"yaw": (0, 1), "up": (1, -1), "right": (2, 1), "forward": (3, -1)}
 else:
@@ -11,9 +13,18 @@ else:
 DEADBAND = 0.08
 
 
+# ---------------------------------------------------------------------------
+# Task 1: Non-Blocking Keyboard & Gamepad Input Reader
+# ---------------------------------------------------------------------------
 class Inputs:
+    """Listens to OS keyboard events (pynput) and optional USB gamepad (pygame)."""
+
     def __init__(self):
         self.held, self.events, self.pad, self.status = set(), [], None, []
+        self._init_keyboard()
+        self._init_joystick()
+
+    def _init_keyboard(self):
         try:
             from pynput import keyboard
 
@@ -28,8 +39,10 @@ class Inputs:
 
             keyboard.Listener(on_press=press, on_release=lambda k: self.held.discard(name(k))).start()
             self.status.append("keyboard ready")
-        except Exception as e:                       # no display, or permission missing
+        except Exception as e:                       # No display or OS input permissions missing
             self.status.append(f"keyboard unavailable ({type(e).__name__})")
+
+    def _init_joystick(self):
         try:
             os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
             os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
@@ -47,9 +60,14 @@ class Inputs:
             self.status.append(f"joystick unavailable ({type(e).__name__})")
 
     def read(self):
+        """Return (stick_dict, events_list) for the current simulator tick."""
         k = self.held
-        out = {"forward": ("w" in k) - ("s" in k), "right": ("d" in k) - ("a" in k),
-               "up": ("up" in k) - ("down" in k), "yaw": ("right" in k) - ("left" in k)}
+        out = {
+            "forward": ("w" in k) - ("s" in k),
+            "right": ("d" in k) - ("a" in k),
+            "up": ("up" in k) - ("down" in k),
+            "yaw": ("right" in k) - ("left" in k),
+        }
         if self.pad is not None:
             for event in self.pygame.event.get():
                 if event.type == self.pygame.JOYBUTTONDOWN and event.button in (0, 1):

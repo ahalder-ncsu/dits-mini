@@ -15,3 +15,13 @@ def test_trim_hover_and_forward(c):
     assert hover["feasible"] and fast["feasible"]
     assert np.isclose(hover["thrust"].sum(), c.MASS * c.GRAVITY, rtol=1e-4)
     assert hover["lde"] == 0 and fast["x"][4] < 0          # nose down to fly forward
+
+
+def test_trim_3d_and_turn(c):
+    climb_side = trim(c, [10.0, 3.0, -1.5])
+    turn = trim(c, [10.0, 0.0, 0.0], psi_dot=0.2)
+    spin = trim(c, [0.0, 0.0, 0.0], psi_dot=0.4)
+    assert climb_side["feasible"] and turn["feasible"] and spin["feasible"]
+    assert climb_side["x"][3] > 0 and climb_side["x"][4] < 0  # bank right + pitch down
+    assert turn["x"][3] > 0                                   # bank inward for +psi_dot right turn
+    assert np.isclose(spin["x"][11], 0.4, atol=1e-3)
