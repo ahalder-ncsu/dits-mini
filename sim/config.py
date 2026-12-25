@@ -20,10 +20,27 @@ def _validate_inputs(c):
     c.N = len(c.HUB_X)
     if not (len(c.HUB_Y) == len(c.ROTOR_DIR) == len(c.ESC_SCALE) == c.N):
         raise ValueError("HUB_X, HUB_Y, ROTOR_DIR and ESC_SCALE must have the same length")
+    hub_z = getattr(c, "HUB_Z", 0.0)
+    c.HUB_Z = np.full(c.N, float(hub_z)) if np.ndim(hub_z) == 0 else np.array(hub_z, dtype=float)
+    if len(c.HUB_Z) != c.N:
+        raise ValueError("HUB_Z must be scalar or have length N")
     if c.MASS <= 0 or min(c.IXX, c.IYY, c.IZZ) <= 0:
         raise ValueError("mass and inertia must be positive")
     if c.TURBULENCE_PCT < 0 or c.WIND_REF_HEIGHT_M <= 0 or c.WIND_SHEAR_EXP < 0 or c.AGL_FLOOR_M <= 0:
         raise ValueError("wind/turbulence parameters must be non-negative (heights > 0)")
+    defaults = {
+        "DYNAMIC_INFLOW": True,
+        "WAKE_INTERACTION": True,
+        "WAKE_CG_DRAG": True,
+        "WAKE_DECAY_RADII": 5.0,
+        "WAKE_V_THRESH_RATIO": 0.15,
+        "WAKE_MAX_DIST_R": 8.0,
+    }
+    for k, v in defaults.items():
+        if not hasattr(c, k):
+            setattr(c, k, v)
+    if c.WAKE_V_THRESH_RATIO <= 0 or c.WAKE_MAX_DIST_R <= 0:
+        raise ValueError("WAKE_V_THRESH_RATIO and WAKE_MAX_DIST_R must be positive")
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +53,7 @@ def _derive_rotor_and_fit(c, csv_path):
     c.SIGMA = c.N_BLADES * c.CHORD / (np.pi * c.R)
     c.THETA75 = rotor_fit.theta75(c.PITCH_INCH, c.ROTOR_DIAMETER)
     c.I_ROTOR = c.N_BLADES / 3 * c.BLADE_MASS * c.R ** 2
-    c.HUB_POS = np.column_stack([c.HUB_X, c.HUB_Y, np.zeros(c.N)])  # Body FRD hub coords [N, 3]
+    c.HUB_POS = np.column_stack([c.HUB_X, c.HUB_Y, c.HUB_Z])  # Body FRD hub coords [N, 3]
 
     _, rpm, thrust, torque = rotor_fit.read_stand(csv_path, c.STAND_THROTTLE_PCT)
     rho_test = c.STAND_PRESSURE_PA / (287.05 * (c.STAND_TEMP_C + 273.15))
@@ -84,6 +101,8 @@ def _derive_airframe_and_hover(c):
     c.DRAG_CD = np.array([c.CD_X, c.CD_Y, c.CD_Z])
     c.TILT_MAX = np.radians(c.TILT_MAX_DEG)
     c.RHO = density(c.FIELD_ELEVATION_M, c.SEA_LEVEL_DENSITY, c.SEA_LEVEL_TEMP_C, c.GRAVITY)
+    c.V_HOVER_IND = float(np.sqrt(c.MASS * c.GRAVITY / (2.0 * c.RHO * c.N * c.DISK_AREA)))
+    c.WAKE_V_THRESH = float(c.WAKE_V_THRESH_RATIO * c.V_HOVER_IND)
 
     # Hover thrust/torque coefficients at field density (used by controller mixer & trim)
     ct, cp = rotor_fit.static_coeffs(c.CL0, c.CD0, c.THETA75, c.SIGMA, c.CLA, c.INDUCED_FACTOR)

@@ -9,6 +9,7 @@ State x = [north, east, down, roll, pitch, yaw, vn, ve, vd, p, q, r]  (NED / bod
 """
 from types import SimpleNamespace
 import numpy as np
+from . import inflow
 from .environment import density
 
 
@@ -36,8 +37,9 @@ def rotor_inflow(c, body_vel_air, rates, omega):
     arr = np.asarray(body_vel_air, dtype=float)
     u0, v0, w0 = (arr[:, 0], arr[:, 1], arr[:, 2]) if arr.ndim == 2 else (arr[0], arr[1], arr[2])
     p, q, r = rates
-    u = u0 - r * c.HUB_Y
-    v = v0 + r * c.HUB_X
+    hub_z = c.HUB_POS[:, 2]
+    u = u0 + q * hub_z - r * c.HUB_Y
+    v = v0 + r * c.HUB_X - p * hub_z
     w = w0 + p * c.HUB_Y - q * c.HUB_X
     tip = np.maximum(omega * c.R, 0.5)
     return (u * u + v * v) / tip ** 2, -w / tip
@@ -174,15 +176,22 @@ def drag_body(c, body_vel_air, rho):
     return -0.5 * rho * c.DRAG_CD * c.DRAG_AREA * v * np.abs(v)
 
 
-def derivative(c, x, thrust, torque, wind, rho):
+def derivative(c, x, thrust, torque, wind, rho, body_force=None, v_wake_cg=None):
     """Compute 12-state derivative dx/dt for [pos_ned, euler, vel_ned, rates_body]."""
     phi, theta, psi = x[3:6]
     vel, (p, q, r) = x[6:9], x[9:12]
     R = rotation_matrix(phi, theta, psi)
     wind_cg = wind.mean(axis=0) if np.ndim(wind) == 2 else np.asarray(wind, dtype=float)
 
-    force = drag_body(c, R.T @ (vel - wind_cg), rho)
-    force[2] -= thrust                                      # Thrust acts along body -z (up)
+    # Both R.T @ (vel - wind_cg) and v_wake_cg are in Body FRD (+z down)
+    vel_air_body = R.T @ (vel - wind_cg)
+    if v_wake_cg is not None:
+        vel_air_body = vel_air_body - np.asarray(v_wake_cg, dtype=float)
+    force = drag_body(c, vel_air_body, rho)
+    if body_force is not None:
+        force = force + np.asarray(body_force, dtype=float)
+    else:
+        force[2] -= thrust                                  # Thrust acts along body -z (up)
     acc = R @ force / c.MASS + np.array([0, 0, c.GRAVITY])
 
     # Guard cos(theta) against pitch = +-90 deg gimbal singularity
@@ -218,11 +227,19 @@ def ground_contact(c, x, armed):
 # ---------------------------------------------------------------------------
 # Task 6: State Initializer & Full Physics Step (RK4)
 # ---------------------------------------------------------------------------
-def initial_state(c, x=None, omega=None, dod=0.0):
-    """Create initial plant state namespace at rest or given state/RPM/DOD."""
+def initial_state(c, x=None, omega=None, dod=0.0, lam=None):
+    """Create initial plant state namespace at rest or given state/RPM/DOD/inflow."""
     x = np.zeros(12) if x is None else np.array(x, dtype=float)
     omega = np.zeros(c.N) if omega is None else np.array(omega, dtype=float)
-    return SimpleNamespace(x=x, omega=omega, dod=float(dod), v_batt=pack_ocv(c, dod), cutoff=False)
+    if lam is None:
+        lam = np.zeros((c.N, 3))
+        if np.any(omega >= c.OMEGA_LOW):
+            a = 0.5 * c.SIGMA * (c.CL0 + c.CLA * c.THETA75) / 3.0
+            b = 0.25 * c.SIGMA * c.CLA
+            lam[:, 0] = np.where(omega >= c.OMEGA_LOW, 2.0 * a / (b + np.sqrt(b * b + 8.0 * a)), 0.0)
+    else:
+        lam = np.array(lam, dtype=float)
+    return SimpleNamespace(x=x, omega=omega, lam=lam, dod=float(dod), v_batt=pack_ocv(c, dod), cutoff=False)
 
 
 def step(c, s, throttle, armed=True, wind=(0.0, 0.0, 0.0)):
@@ -231,36 +248,52 @@ def step(c, s, throttle, armed=True, wind=(0.0, 0.0, 0.0)):
     wind = np.asarray(wind, dtype=float)
     wind_cg = wind.mean(axis=0) if wind.ndim == 2 else wind
     x = s.x
+    lam_prev = getattr(s, "lam", np.zeros((c.N, 3)))
 
-    # 1. Air density and per-hub relative airflow in body frame
+    # 1. Air density, per-hub relative airflow in body FRD, and off-disk wake interference
     rho = density(c.FIELD_ELEVATION_M - x[2], c.SEA_LEVEL_DENSITY, c.SEA_LEVEL_TEMP_C, c.GRAVITY)
     R = rotation_matrix(*x[3:6])
     body_vel = ((x[6:9] - wind) @ R) if wind.ndim == 2 else R.T @ (x[6:9] - wind)
-    mu2, lam_c = rotor_inflow(c, body_vel, x[9:12], s.omega)
+    if getattr(c, "WAKE_INTERACTION", True) or getattr(c, "WAKE_CG_DRAG", True):
+        lam_int, v_wake_cg = inflow.rotor_interference(c, lam_prev, body_vel, x[9:12], s.omega)
+        if not getattr(c, "WAKE_INTERACTION", True):
+            lam_int = np.zeros((c.N, 3))
+        if not getattr(c, "WAKE_CG_DRAG", True):
+            v_wake_cg = np.zeros(3)
+    else:
+        lam_int, v_wake_cg = np.zeros((c.N, 3)), np.zeros(3)
 
-    # 2. Rotor aerodynamics, motor/ESC spin-up, and battery sag
+    # 2. Rotor aerodynamics (3-state Pitt-Peters + analytical BET), motor/ESC, and battery sag
     powered = bool(armed) and not s.cutoff
-    active = (s.omega >= c.OMEGA_LOW) & powered
-    ct, cp = rotor_coefficients(c, np.where(active, mu2, 0.0), np.where(active, lam_c, 0.0))
-    _, q_now = rotor_loads(c, ct, cp, s.omega, rho)
+    out_now = inflow.inflow_rhs(c, lam_prev, body_vel, x[9:12], s.omega, rho, lam_int=lam_int)
+    q_now = out_now["q_aero"]
     omega, current, d_eff, i_motor = motor_step(c, throttle, s.v_batt, s.omega, q_now, powered, dt)
     dod, v_batt, cutoff = battery_step(c, current, s.dod, s.cutoff, dt)
+    lam_next = inflow.step_inflow(c, lam_prev, body_vel, x[9:12], omega, rho, dt, lam_int=lam_int)
+    out = inflow.inflow_rhs(c, lam_next, body_vel, x[9:12], omega, rho, lam_int=lam_int)
 
-    # 3. Net thrust & body moments (including optional rotor spin-up reaction torque)
-    thrust, q_aero = rotor_loads(c, ct, cp, omega, rho)
-    q_body = q_aero + c.I_ROTOR * (omega - s.omega) / dt if c.ROTOR_SPINUP_TORQUE else q_aero
-    torque = np.array([-np.sum(c.HUB_Y * thrust), np.sum(c.HUB_X * thrust), np.sum(c.ROTOR_DIR * q_body)])
+    # 3. Full hub forces (T, H) & moments (Mx, My, Q_aero + spin-up) summed at CG
+    spinning = omega >= 1.0
+    thrust = np.where(spinning, out["thrust"], 0.0)
+    q_aero = np.where(spinning, out["q_aero"], 0.0)
+    hub_forces = np.where(spinning[:, None], out["hub_forces"], 0.0)
+    hub_moments = np.where(spinning[:, None], out["hub_moments"], 0.0)
+
+    force_body = hub_forces.sum(axis=0)
+    q_body = q_aero + (c.I_ROTOR * (omega - s.omega) / dt if c.ROTOR_SPINUP_TORQUE else 0.0)
+    torque = np.cross(c.HUB_POS, hub_forces).sum(axis=0) + hub_moments.sum(axis=0)
+    torque[2] = np.sum(c.ROTOR_DIR * q_body)
     total = float(np.sum(thrust))
 
     # 4. 6-DOF RK4 rigid-body integration and ground contact
-    k1 = derivative(c, x, total, torque, wind_cg, rho)
-    k2 = derivative(c, x + 0.5 * dt * k1, total, torque, wind_cg, rho)
-    k3 = derivative(c, x + 0.5 * dt * k2, total, torque, wind_cg, rho)
-    k4 = derivative(c, x + dt * k3, total, torque, wind_cg, rho)
+    k1 = derivative(c, x, total, torque, wind_cg, rho, body_force=force_body, v_wake_cg=v_wake_cg)
+    k2 = derivative(c, x + 0.5 * dt * k1, total, torque, wind_cg, rho, body_force=force_body, v_wake_cg=v_wake_cg)
+    k3 = derivative(c, x + 0.5 * dt * k2, total, torque, wind_cg, rho, body_force=force_body, v_wake_cg=v_wake_cg)
+    k4 = derivative(c, x + dt * k3, total, torque, wind_cg, rho, body_force=force_body, v_wake_cg=v_wake_cg)
     xn = ground_contact(c, x + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4), armed and not cutoff)
     xn[5] = (xn[5] + np.pi) % (2 * np.pi) - np.pi          # Wrap yaw to [-pi, pi) (+-180 deg)
 
-    new = SimpleNamespace(x=xn, omega=omega, dod=dod, v_batt=v_batt, cutoff=cutoff)
+    new = SimpleNamespace(x=xn, omega=omega, lam=lam_next, dod=dod, v_batt=v_batt, cutoff=cutoff)
     info = dict(
         throttle=d_eff,
         rpm=omega * 30 / np.pi,
@@ -270,5 +303,11 @@ def step(c, s, throttle, armed=True, wind=(0.0, 0.0, 0.0)):
         p_shaft=q_aero * omega,
         p_elec=d_eff * s.v_batt * i_motor,
         wind=wind_cg,
+        lam=lam_next,
+        lam_int=lam_int,
+        v_wake_cg=v_wake_cg,
+        thrust=thrust,
+        hub_forces=hub_forces,
+        hub_moments=hub_moments,
     )
     return new, info

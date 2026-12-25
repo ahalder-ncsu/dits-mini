@@ -7,22 +7,33 @@ import tempfile
 from pathlib import Path
 import viser
 
+VIEWER_TITLE = "dits-mini Flight Simulator"
+
 # ---------------------------------------------------------------------------
-# Task 1: Inject Browser Key-Blocker Script
+# Task 1: Inject Browser Key-Blocker & Active-Tab Title Script
 # ---------------------------------------------------------------------------
-SCRIPT = """<script>
-(() => {
+SCRIPT = f"""<script>
+(() => {{
+  const title = "{VIEWER_TITLE}";
+  const lockTitle = () => {{ if (document.title !== title) document.title = title; }};
+  lockTitle();
+  document.addEventListener("DOMContentLoaded", () => {{
+    lockTitle();
+    const el = document.querySelector("title");
+    if (el) new MutationObserver(lockTitle).observe(el, {{ childList: true }});
+  }});
+
   const keys = new Set(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight",
                        "KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","Space"]);
-  const block = (e) => {
+  const block = (e) => {{
     const t = e.target;
     const typing = t && (t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && !t.readOnly
                    && ["text", "number", "search"].includes(t.type)));
-    if (!typing && keys.has(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); }
-  };
+    if (!typing && keys.has(e.code)) {{ e.preventDefault(); e.stopImmediatePropagation(); }}
+  }};
   window.addEventListener("keydown", block, true);
   window.addEventListener("keyup", block, true);
-})();
+}})();
 </script>"""
 
 

@@ -5,11 +5,12 @@ Then open http://localhost:8080
 """
 import argparse
 import copy
+import csv
 import time
 from collections import deque
 import numpy as np
 import viser.uplot as uplot
-from sim import config, missions, plant
+from sim import config, inflow, missions, plant
 from sim.controller import Controller, gains_at, load_gains
 from sim.environment import Wind
 from visualize.input_devices import Inputs
@@ -20,6 +21,8 @@ PLOT_HZ = 10                 # Euler uplot & flight trail rate [Hz] (heavier bro
 GRID_STEP = 5.0              # Ground grid snaps in whole sections [m]
 DOUBLE_CLICK_S = 0.4
 STICK_LEAD_LIMIT = 2.0       # Max distance manual setpoint leads aircraft [m]
+WAKE_NR, WAKE_NA = 5, 24     # On-disk inflow heatmap resolution (radial x azimuth)
+WAKE_RINGS, WAKE_CIRC = 6, 16  # Skewed wake funnel resolution (axial bands x circumferential)
 
 
 # ---------------------------------------------------------------------------
@@ -50,23 +53,134 @@ def blend(a, b, f):
     return a + f * d
 
 
+def _load_mission_csv_results():
+    """Read pass/fail results from the newest results/*/missions_summary.csv, if present."""
+    results_dir = config.ROOT / "results"
+    if not results_dir.exists():
+        return {}
+    csvs = sorted(results_dir.glob("*/missions_summary.csv"))
+    if not csvs:
+        return {}
+    out = {}
+    with open(csvs[-1], newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            mid = row.get("mission", "").strip()
+            res = row.get("result", "").strip().upper()
+            if mid and res in ("PASS", "FAIL"):
+                out[mid] = res.lower()
+    return out
+
+
+def _wake_colormap(vals, vmax):
+    """Map velocity magnitudes [0, vmax] to RGB uint8 (blue -> cyan -> green -> yellow -> red)."""
+    t = np.clip(np.asarray(vals, dtype=float) / max(vmax, 1e-6), 0.0, 1.0)
+    stops = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    rgb_stops = np.array([
+        [30, 70, 210],
+        [0, 190, 230],
+        [50, 210, 90],
+        [245, 210, 40],
+        [235, 55, 45],
+    ], dtype=float)
+    r = np.interp(t, stops, rgb_stops[:, 0])
+    g = np.interp(t, stops, rgb_stops[:, 1])
+    b = np.interp(t, stops, rgb_stops[:, 2])
+    return np.stack([r, g, b], axis=-1).astype(np.uint8)
+
+
 def build_drone(server, c):
     """Build 3D fuselage, arms, rotor disks, and spinning blades from aircraft config."""
     scene = server.scene
     body = scene.add_frame("/drone", show_axes=False)
     scene.add_box("/drone/fuselage", (60, 60, 70), (c.FUSELAGE_LENGTH, c.FUSELAGE_WIDTH, c.FUSELAGE_HEIGHT))
     scene.add_box("/drone/nose", (240, 200, 0), (0.08, 0.08, 0.04), position=(c.FUSELAGE_LENGTH / 2, 0, 0.1))
-    blades = []
+    blades, disks = [], []
     for i in range(c.N):
-        hub = np.array([c.HUB_X[i], -c.HUB_Y[i], c.FUSELAGE_HEIGHT / 2])
+        hub = np.array([c.HUB_X[i], -c.HUB_Y[i], -c.HUB_POS[i, 2]])
         color = (40, 120, 220) if c.ROTOR_DIR[i] > 0 else (220, 80, 60)
         root = np.array([np.clip(hub[0], -c.FUSELAGE_LENGTH / 2, c.FUSELAGE_LENGTH / 2), 0, hub[2]])
         scene.add_line_segments(f"/drone/arm{i}", np.array([[root, hub]]), (30, 30, 30), thickness=0.025)
-        scene.add_cylinder(f"/drone/disk{i}", c.R, 0.004, color, opacity=0.18, position=tuple(hub))
-        blade = scene.add_frame(f"/drone/rotor{i}", show_axes=False, position=tuple(hub))
+        disks.append(scene.add_cylinder(f"/drone/disk{i}", c.R, 0.004, color, opacity=0.18, position=tuple(hub)))
+        blade = scene.add_frame(f"/drone/rotor{i}", show_axes=False, position=(hub[0], hub[1], hub[2] + 0.006))
         scene.add_box(f"/drone/rotor{i}/blade", color, (2 * c.R, c.CHORD, 0.008))
         blades.append(blade)
-    return body, blades
+    return body, blades, disks
+
+
+def _colorbar_html(vmax, v_thresh):
+    """Build compact HTML colorbar matching _wake_colormap over [0, vmax] with v_thresh tick."""
+    pct = float(np.clip(100.0 * v_thresh / max(vmax, 1e-6), 0.0, 100.0))
+    grad = "linear-gradient(90deg, rgb(30,70,210) 0%, rgb(0,190,230) 25%, rgb(50,210,90) 50%, rgb(245,210,40) 75%, rgb(235,55,45) 100%)"
+    ticks = "".join(f"<span>{0.25 * k * vmax:.1f}</span>" for k in range(5))
+    return (
+        f"<div style='font:11px/1.3 monospace;padding:2px 4px'>"
+        f"<div style='display:flex;justify-content:space-between;margin-bottom:3px'>"
+        f"<b>Inflow / wake |v| [m/s]</b><span>cutoff: {v_thresh:.2f}</span></div>"
+        f"<div style='position:relative;height:12px;border-radius:3px;background:{grad};border:1px solid #4446'>"
+        f"<div style='position:absolute;left:{pct:.1f}%;top:-2px;bottom:-2px;width:2px;background:#fff;"
+        f"box-shadow:0 0 2px #000'></div></div>"
+        f"<div style='display:flex;justify-content:space-between;margin-top:2px;color:#aaa'>{ticks}</div>"
+        f"</div>"
+    )
+
+
+def _build_wake_meshes(server, c):
+    """Prebuild 5 batched disk-heatmap rings + 6*N skewed funnel bands (initially hidden)."""
+    scene = server.scene
+    dpsi = 2.0 * np.pi / WAKE_NA
+    psi_a = np.arange(WAKE_NA) * dpsi
+    disk_handles = []
+
+    # Unit quad template per radial ring, instanced across (N rotors x WAKE_NA azimuths)
+    faces_q = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+    pos_disk = np.repeat(
+        np.column_stack([c.HUB_X, -c.HUB_Y, -c.HUB_POS[:, 2] + 0.001]),
+        WAKE_NA, axis=0,
+    ).astype(np.float32)
+    wxyz_ring = np.column_stack([
+        np.cos(0.5 * psi_a), np.zeros(WAKE_NA), np.zeros(WAKE_NA), np.sin(0.5 * psi_a)
+    ])
+    wxyz_disk = np.tile(wxyz_ring, (c.N, 1)).astype(np.float32)
+    colors_init = np.full((c.N * WAKE_NA, 3), 80, dtype=np.uint8)
+
+    for ir in range(WAKE_NR):
+        r0 = ir / WAKE_NR * c.R
+        r1 = (ir + 1) / WAKE_NR * c.R
+        c0, s0 = np.cos(-0.5 * dpsi), np.sin(-0.5 * dpsi)
+        c1, s1 = np.cos(0.5 * dpsi), np.sin(0.5 * dpsi)
+        verts = np.array([
+            [r0 * c0, r0 * s0, 0.0],
+            [r1 * c0, r1 * s0, 0.0],
+            [r1 * c1, r1 * s1, 0.0],
+            [r0 * c1, r0 * s1, 0.0],
+        ], dtype=np.float32)
+        h = scene.add_batched_meshes_simple(
+            f"/drone/wake_disk_{ir}", verts, faces_q, wxyz_disk, pos_disk,
+            batched_colors=colors_init, opacity=None, side="double",
+            cast_shadow=False, receive_shadow=False, visible=False,
+        )
+        disk_handles.append(h)
+
+    # Fixed topology for each axial ring band of the skewed wake funnel
+    idx = np.arange(WAKE_CIRC, dtype=np.uint32)
+    nxt = (idx + 1) % WAKE_CIRC
+    f1 = np.column_stack([idx, idx + WAKE_CIRC, nxt + WAKE_CIRC])
+    f2 = np.column_stack([idx, nxt + WAKE_CIRC, nxt])
+    funnel_faces = np.vstack([f1, f2]).astype(np.uint32)
+    verts_init = np.zeros((2 * WAKE_CIRC, 3), dtype=np.float32)
+    funnel_handles = []
+    for i in range(c.N):
+        rings = [
+            scene.add_mesh_simple(
+                f"/drone/wake_funnel_{i}_{k}", verts_init, funnel_faces,
+                color=(40, 180, 230), opacity=0.22, side="double",
+                cast_shadow=False, receive_shadow=False, visible=False,
+            )
+            for k in range(WAKE_RINGS)
+        ]
+        funnel_handles.append(rings)
+
+    return disk_handles, funnel_handles, psi_a
 
 
 def bars(title, values, top, fmt):
@@ -87,7 +201,7 @@ class App:
     def __init__(self, c, gains, port):
         self.c, self.gains = c, gains
         self.server = start_server(port)
-        self.inputs = Inputs()
+        self.inputs = Inputs(has_client=lambda: len(self.server.get_clients()) > 0)
         self.build_scene()
         self.build_gui()
         self.reset()
@@ -100,7 +214,9 @@ class App:
         self.world = s.add_frame("/world", show_axes=False)
         self.grid = s.add_grid("/world/ground", width=100, height=100, cell_size=1.0,
                                section_size=GRID_STEP, infinite_grid=True, fade_distance=80.0)
-        self.body, self.blades = build_drone(self.server, self.c)
+        self.body, self.blades, self.disks = build_drone(self.server, self.c)
+        self.wake_disks, self.wake_funnels, self._wake_psi = _build_wake_meshes(self.server, self.c)
+        self._wake_was_on = False
         self.target = s.add_box("/world/target", (40, 200, 90), (0.15, 0.15, 0.15), opacity=0.6)
         self.trail = deque(maxlen=150)
         self.trail_handle = None
@@ -164,7 +280,11 @@ class App:
             + "; ".join(self.inputs.status)
         )
         with g.add_folder("Flight computer"):
-            self.mode = g.add_dropdown("Mode", ("manual",) + tuple(missions.MISSIONS))
+            self._mission_status = _load_mission_csv_results()
+            self._mode_keys = {}
+            self._updating_mode = False
+            self._rebuild_mode_options()
+            self.mode = g.add_dropdown("Mode", tuple(self._mode_keys))
             self.arm_button = g.add_button("Arm / disarm (space)")
             self.pause_button = g.add_button("Pause", color="blue")
             self.reset_button = g.add_button("Reset vehicle (R)")
@@ -183,14 +303,51 @@ class App:
             self.wind_d = g.add_slider("Wind down m/s", -5.0, 5.0, 0.5, float(self.c.WIND_STEADY_NED[2]))
             self.turb_pct = g.add_slider("Turbulence %", 0.0, 30.0, 1.0, float(self.c.TURBULENCE_PCT))
 
+        with g.add_folder("Aerodynamics / Wake"):
+            self.show_wake = g.add_checkbox("Show rotor wakes", initial_value=False)
+            self.wake_thresh = g.add_slider(
+                "Wake cutoff v_thresh [m/s]", 0.2, round(float(self.c.V_HOVER_IND), 1),
+                0.1, round(float(self.c.WAKE_V_THRESH), 2),
+            )
+
         self.paused = False
+        self.colorbar_panel = g.add_panel(visible=False)
+        with self.colorbar_panel.add_tab("Wake scale"):
+            self.colorbar_html = g.add_html(_colorbar_html(1.8 * self.c.V_HOVER_IND, float(self.wake_thresh.value)))
+        self.colorbar_panel.float(x=16, y=-16, width=320)
+        self.wake_thresh.on_update(
+            lambda _: setattr(self.colorbar_html, "content", _colorbar_html(1.8 * self.c.V_HOVER_IND, float(self.wake_thresh.value)))
+        )
+
         self.server.gui.main_panel.dock_right()
         self.arm_button.on_click(lambda _: self.inputs.events.append("arm"))
         self.pause_button.on_click(lambda _: self._toggle_pause())
         self.reset_button.on_click(lambda _: self.inputs.events.append("reset"))
         self.reset_tuning_button.on_click(lambda _: self.reset_tuning())
-        self.mode.on_update(lambda _: self.inputs.events.append("reset"))
+        self.mode.on_update(lambda _: None if self._updating_mode else self.inputs.events.append("reset"))
         self.alpha.on_update(lambda _: self._on_alpha_change())
+
+    def _rebuild_mode_options(self):
+        """Build ordered Mode dropdown labels from current per-mission status ('pass'/'fail'/'--')."""
+        self._mode_keys = {"manual": "manual"}
+        self._key_to_label = {"manual": "manual"}
+        for key, m in missions.MISSIONS.items():
+            tag = self._mission_status.get(key, "--")
+            label = f"{key} ({tag}): {m['name']}"
+            self._mode_keys[label] = key
+            self._key_to_label[key] = label
+
+    def _set_mission_status(self, key, status):
+        """Update one mission's dropdown label to (pass)/(fail) without resetting the live view."""
+        self._mission_status[key] = status
+        cur_key = self._mode_key()
+        self._rebuild_mode_options()
+        self._updating_mode = True
+        try:
+            self.mode.options = tuple(self._mode_keys)
+            self.mode.value = self._key_to_label[cur_key]
+        finally:
+            self._updating_mode = False
 
     def _toggle_pause(self):
         self.paused = not self.paused
@@ -226,10 +383,14 @@ class App:
         self.ctrl.g["PILOT_CLIMB_SPEED"] = float(self.z_speed.value)
         self.ctrl.g["YAW_RATE_MAX"] = float(np.radians(self.yaw_rate.value))
 
+    def _mode_key(self):
+        """Return raw mission key ('manual' or 'M1'..'M15') for the selected Mode dropdown label."""
+        return self._mode_keys[self.mode.value]
+
     # ---- Simulation reset & step -----------------------------------------
     def reset(self):
         """Reset vehicle physics, controller state, timers, and wind RNG (keeps tuning sliders)."""
-        name = self.mode.value
+        name = self._mode_key()
         self.c_run = copy.copy(self.c)
         self.c_run.ESC_SCALE = np.array(self.c.ESC_SCALE, dtype=float).copy()
 
@@ -265,7 +426,11 @@ class App:
         self.prev_wind = np.zeros(3)
         self.prev_rpm = self.state.omega * 30.0 / np.pi
         self.prev_thr = np.zeros(self.c.N)
+        self.prev_air = np.zeros(3)
         self.k, self.armed_ticks, self.info = 0, 0, None
+        self._cutoff_ticks = 0
+        self.mission_log = None if name == "manual" else missions.Log()
+        self.mission_done = False
         self.trail.clear()
         self.plot_data.clear()
 
@@ -288,7 +453,7 @@ class App:
     def tick(self, stick):
         c = self.c_run
         self._apply_live_limits()
-        name = self.mode.value
+        name = self._mode_key()
         self.prev_cmd = self.cmd.copy()
 
         if name == "manual":
@@ -314,6 +479,7 @@ class App:
         throttle = self.ctrl.step(x_obs, self.state.v_batt, self.cmd, armed)
         hub_offsets = (plant.rotation_matrix(*self.state.x[3:6]) @ c.HUB_POS.T).T
         air = self.wind.step(-self.state.x[2], self.state.x[6:9], c.DT, hub_offsets_ned=hub_offsets)
+        self.prev_air = air.mean(axis=0) if air.ndim == 2 else air
 
         self.prev_x = self.state.x.copy()
         if self.info is not None:
@@ -325,9 +491,144 @@ class App:
         if armed:
             self.armed_ticks += 1
 
+        if name != "manual" and self.mission_log is not None and not self.mission_done:
+            self.mission_log.add(
+                t=self.k * c.DT, x=self.state.x, cmd=self.cmd, armed=armed,
+                autoland=self.ctrl.autoland, cutoff=self.state.cutoff,
+                throttle_cmd=throttle, tilt_cmd=self.ctrl.roll_pitch_cmd,
+                **{n: self.info[n] for n in ("throttle", "rpm", "i_batt", "v_batt", "soc", "p_shaft", "p_elec", "wind")},
+            )
+            m = missions.MISSIONS[name]
+            if m["kind"] == "autoland_endurance":
+                self._cutoff_ticks = (self._cutoff_ticks + 1) if self.state.cutoff else 0
+                finished = self._cutoff_ticks >= 100 or self.k >= m["ticks"]
+            else:
+                finished = self.k >= m["ticks"]
+            if finished:
+                chk = missions.check(c, name, self.mission_log.finish())
+                self._set_mission_status(name, "pass" if all(chk.values()) else "fail")
+                self.mission_done = True
+
     # ---- Rendering & telemetry -------------------------------------------
+    def _update_wake(self, x):
+        """Update the 53 wake handles (5 disk rings + 6*N funnel bands) inside atomic()."""
+        c = self.c_run
+        show = bool(self.show_wake.value)
+        if not show:
+            if self._wake_was_on:
+                self.colorbar_panel.visible = False
+                for d in self.disks:
+                    d.visible = True
+                for h in self.wake_disks:
+                    h.visible = False
+                for rings in self.wake_funnels:
+                    for h in rings:
+                        h.visible = False
+                self._wake_was_on = False
+            return
+
+        if not self._wake_was_on:
+            self.colorbar_panel.visible = True
+            for d in self.disks:
+                d.visible = False
+            for h in self.wake_disks:
+                h.visible = True
+            self._wake_was_on = True
+
+        vmax = 1.8 * c.V_HOVER_IND
+        v_thresh = float(self.wake_thresh.value)
+        omega = self.state.omega
+        lam = self.state.lam
+        lam_int = self.info["lam_int"]
+        R_rot = plant.rotation_matrix(*x[3:6])
+        body_vel = R_rot.T @ (x[6:9] - self.prev_air)
+        wf = inflow.wind_frame(c, body_vel, x[9:12], omega)
+
+        # 1. On-disk inflow heatmaps (total v_i + v_int across 5 radial x 24 azimuth cells)
+        cos_p, sin_p = np.cos(self._wake_psi), np.sin(self._wake_psi)
+        dx_u = cos_p[None, :]                 # Body +x forward unit direction in /drone
+        dy_u = -sin_p[None, :]                # Viser y-left -> Body FRD y-right = -sin(psi)
+        x_aft_u = -(dx_u * wf["ex_x"][:, None] + dy_u * wf["ex_y"][:, None])
+        y_adv_u = -(dx_u * (wf["spin"] * wf["er_x"])[:, None] + dy_u * (wf["spin"] * wf["er_y"])[:, None])
+        lam0_t = (lam[:, 0] + lam_int[:, 0])[:, None]
+        lams_t = (lam[:, 1] + lam_int[:, 1])[:, None]
+        lamc_t = (lam[:, 2] + lam_int[:, 2])[:, None]
+        v_tip = np.where(omega >= 1.0, wf["v_tip"], 0.0)[:, None]
+
+        for ir, h in enumerate(self.wake_disks):
+            r_mid = (ir + 0.5) / WAKE_NR
+            v_cell = v_tip * (lam0_t + r_mid * (lams_t * y_adv_u + lamc_t * x_aft_u))
+            h.batched_colors = _wake_colormap(np.maximum(v_cell, 0.0).ravel(), vmax)
+
+        # 2. Skewed wake funnels down to v_thresh (up to WAKE_MAX_DIST_R)
+        z_samples = np.linspace(0.05, c.WAKE_MAX_DIST_R, 20)
+        chi = np.arctan2(wf["mu"], np.maximum(lam[:, 0], 1e-3))
+        phi_c = np.linspace(0.0, 2.0 * np.pi, WAKE_CIRC, endpoint=False)
+        cc, sc = np.cos(phi_c), np.sin(phi_c)
+
+        for i in range(c.N):
+            if omega[i] < 1.0:
+                for h in self.wake_funnels[i]:
+                    h.visible = False
+                continue
+
+            z_top = -c.HUB_POS[i, 2]
+
+            # Trace rotor i's skewed centerline to find cutoff depth where |v_ind| <= v_thresh
+            tan_c = np.tan(chi[i])
+            ex_x, ex_y = wf["ex_x"][i], wf["ex_y"][i]
+            er_x, er_y, sp = wf["er_x"][i], wf["er_y"][i], wf["spin"][i]
+            pts_line = np.column_stack([
+                c.HUB_X[i] - z_samples * tan_c * c.R * ex_x,
+                c.HUB_Y[i] - z_samples * tan_c * c.R * ex_y,
+                c.HUB_POS[i, 2] + z_samples * c.R,
+            ])
+            vel_line = inflow.offdisk_velocity(
+                c, lam, body_vel, x[9:12], omega, pts_line, wf=wf, return_per_rotor=True
+            )[i, :, 2]
+            below = np.flatnonzero(vel_line < v_thresh)
+            if len(below) == 0:
+                z_cut = c.WAKE_MAX_DIST_R
+            elif below[0] == 0:
+                z_cut = 0.25
+            else:
+                k0 = below[0] - 1
+                v0, v1 = vel_line[k0], vel_line[k0 + 1]
+                frac = (v0 - v_thresh) / max(v0 - v1, 1e-6)
+                z_cut = float(z_samples[k0] + frac * (z_samples[k0 + 1] - z_samples[k0]))
+
+            z_rings = np.linspace(0.0, z_cut, WAKE_RINGS + 1)
+            r_rings = c.R / np.sqrt(1.0 + z_rings / np.sqrt(z_rings ** 2 + 1.0))
+            pts_rings = np.column_stack([
+                c.HUB_X[i] - z_rings * tan_c * c.R * ex_x,
+                c.HUB_Y[i] - z_rings * tan_c * c.R * ex_y,
+                c.HUB_POS[i, 2] + z_rings * c.R,
+            ])
+            v_rings = np.maximum(
+                inflow.offdisk_velocity(
+                    c, lam, body_vel, x[9:12], omega, pts_rings, wf=wf, return_per_rotor=True
+                )[i, :, 2],
+                0.0,
+            )
+
+            # Build ring vertices in /drone z-up frame: (x_frd, -y_frd, z_top - z_dn*R)
+            ring_xyz = []
+            for zr, rr in zip(z_rings, r_rings):
+                cx = c.HUB_X[i] - zr * tan_c * c.R * ex_x
+                cy = c.HUB_Y[i] - zr * tan_c * c.R * ex_y
+                vx = cx - rr * (cc * ex_x + sc * sp * er_x)
+                vy_frd = cy - rr * (cc * ex_y + sc * sp * er_y)
+                vz_viser = np.full(WAKE_CIRC, z_top - zr * c.R)
+                ring_xyz.append(np.column_stack([vx, -vy_frd, vz_viser]).astype(np.float32))
+
+            mid_rgb = _wake_colormap(0.5 * (v_rings[:-1] + v_rings[1:]), vmax)
+            for k, h in enumerate(self.wake_funnels[i]):
+                h.visible = True
+                h.vertices = np.vstack([ring_xyz[k], ring_xyz[k + 1]])
+                h.color = (int(mid_rgb[k, 0]), int(mid_rgb[k, 1]), int(mid_rgb[k, 2]))
+
     def draw_frame(self, part, frame_dt, rate, fps):
-        """60 Hz atomic update: aircraft, blades, target cube, wind arrow, bars, and timers."""
+        """60 Hz atomic update: aircraft, blades, target cube, wind arrow, wake, bars, and timers."""
         x = blend(self.prev_x, self.state.x, part)
         cmd_i = self.prev_cmd + part * (self.cmd - self.prev_cmd)
         rpm_i = self.prev_rpm + part * (self.info["rpm"] - self.prev_rpm)
@@ -360,11 +661,12 @@ class App:
                 self.wind_arrows.remove()
                 self.wind_arrows = None
 
+            self._update_wake(x)
             self.draw_text(x, self.info, rpm_i, thr_i, rate, fps, rate * self.c.DT, t_now)
         self.server.flush()
 
     def draw_text(self, x, info, rpm_i, thr_i, rate, fps, rtf, t_now):
-        name = self.mode.value
+        name = self._mode_key()
         t_armed = self.armed_ticks * self.c.DT
         state_lbl = "AUTOLAND" if self.ctrl.autoland else ("ARMED" if self.armed else "DISARMED")
         if self.state.cutoff:

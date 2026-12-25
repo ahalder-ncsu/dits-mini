@@ -48,6 +48,7 @@ STAND_PRESSURE_PA = 101325.0                  # Test-stand ambient pressure [Pa]
 FUSELAGE_LENGTH = 2 * ROTOR_DIAMETER          # [m] 3D viewer box only
 FUSELAGE_WIDTH = ROTOR_DIAMETER / 2           # [m] 3D viewer box only
 FUSELAGE_HEIGHT = ROTOR_DIAMETER / 2          # [m] Used for 3D viewer box AND Ax/Ay drag areas
+HUB_Z = -FUSELAGE_HEIGHT / 2                  # [m] Hub z offset relative to CG (FRD +z down; negative = above CG)
 CD_X, CD_Y, CD_Z = 1.0, 1.0, 1.0              # Flat-plate drag coefficients along body x, y, z
 
 
@@ -113,6 +114,12 @@ TIP_MACH_LIMIT = 0.6                          # Rotor tip Mach limit (caps max R
 SPEED_OF_SOUND = 343.0                        # Speed of sound [m/s]
 LOW_RPM = 1000.0                              # Below this RPM, use static hover CT/CP coefficients
 TAU_SLIDE = 0.1                               # Ground-contact horizontal friction decay time constant [s]
+DYNAMIC_INFLOW = True                         # 3-state Pitt-Peters dynamic inflow per rotor
+WAKE_INTERACTION = True                       # Off-disk 4-point (0.75R) rotor-rotor wake coupling
+WAKE_CG_DRAG = True                           # Add summed rotor wake at CG into fuselage drag airspeed
+WAKE_DECAY_RADII = 5.0                        # Far-field skewed-wake exponential decay length [R] (<=0 disables)
+WAKE_V_THRESH_RATIO = 0.15                    # Wake funnel cutoff as fraction of nominal hover induced speed v_h
+WAKE_MAX_DIST_R = 8.0                         # Max downstream wake funnel extent [R]
 
 
 # ===========================================================================

@@ -7,7 +7,7 @@ Run:
 import argparse
 import numpy as np
 from scipy.optimize import least_squares
-from sim import config, plant
+from sim import config, inflow, plant
 from sim.controller import mixer_matrix
 
 
@@ -15,10 +15,15 @@ from sim.controller import mixer_matrix
 # Task 1: Solve 6-DOF Steady Equilibrium (Translational + Coordinated Turn)
 # ---------------------------------------------------------------------------
 def _solve_aero_equilibrium(c, vel, psi_dot, wind):
-    """Solve [roll, pitch, thrust, Mx, My, Mz] for steady NED vel and yaw rate psi_dot."""
+    """Solve [roll, pitch, thrust, Mx, My, Mz, lam_0..lam_{N-1}] for steady flight."""
     alloc = np.linalg.pinv(mixer_matrix(c))
     # Centripetal NED acceleration [0, 0, psi_dot] x vel for steady circular turn (0 if straight/hover)
     a_req = np.array([-psi_dot * vel[1], psi_dot * vel[0], 0.0])
+
+    # Analytical hover inflow initial guess for lam[:, 0]
+    a_h = 0.5 * c.SIGMA * (c.CL0 + c.CLA * c.THETA75) / 3.0
+    b_h = 0.25 * c.SIGMA * c.CLA
+    lam_hov = max(1e-4, float(2.0 * a_h / (b_h + np.sqrt(b_h * b_h + 8.0 * a_h))))
 
     def evaluate(z):
         phi, theta = z[0], z[1]
@@ -31,21 +36,38 @@ def _solve_aero_equilibrium(c, vel, psi_dot, wind):
         x = np.r_[0, 0, -10, phi, theta, 0, vel, rates]
         thrust_cmd = alloc @ (np.array([z[2], z[3], z[4], z[5]]) * [c.MASS * c.GRAVITY, 10, 10, 1])
         omega = np.sqrt(np.maximum(thrust_cmd, 0.01) / c.HOVER_A)
-        body = plant.rotation_matrix(*x[3:6]).T @ (vel - wind)
-        mu2, lam = plant.rotor_inflow(c, body, rates, omega)
-        t, q = plant.rotor_loads(c, *plant.rotor_coefficients(c, mu2, lam), omega, c.RHO)
-        torque = np.array([-np.sum(c.HUB_Y * t), np.sum(c.HUB_X * t), np.sum(c.ROTOR_DIR * q)])
-        d = plant.derivative(c, x, t.sum(), torque, wind, c.RHO)
-        return x, omega, t, q, np.r_[d[6:9] - a_req, d[9:12]]
+        lam = z[6:].reshape(c.N, 3)
 
-    # Use extra BEMT iterations temporarily for tight trim convergence
-    old = c.BEMT_ITERS
-    c.BEMT_ITERS = 25
-    try:
-        sol = least_squares(lambda z: evaluate(z)[4], [0, -0.01, 1, 0, 0, 0], xtol=1e-12, ftol=1e-12)
-        return evaluate(sol.x)
-    finally:
-        c.BEMT_ITERS = old
+        body = plant.rotation_matrix(*x[3:6]).T @ (vel - wind)
+        if getattr(c, "WAKE_INTERACTION", True) or getattr(c, "WAKE_CG_DRAG", True):
+            lam_int, v_wake_cg = inflow.rotor_interference(c, lam, body, rates, omega)
+            if not getattr(c, "WAKE_INTERACTION", True):
+                lam_int = np.zeros((c.N, 3))
+            if not getattr(c, "WAKE_CG_DRAG", True):
+                v_wake_cg = np.zeros(3)
+        else:
+            lam_int, v_wake_cg = np.zeros((c.N, 3)), np.zeros(3)
+
+        out = inflow.inflow_rhs(c, lam, body, rates, omega, c.RHO, lam_int=lam_int)
+        force_body = out["hub_forces"].sum(axis=0)
+        torque = np.cross(c.HUB_POS, out["hub_forces"]).sum(axis=0) + out["hub_moments"].sum(axis=0)
+        torque[2] = np.sum(c.ROTOR_DIR * out["q_aero"])
+        d = plant.derivative(
+            c, x, out["thrust"].sum(), torque, wind, c.RHO,
+            body_force=force_body, v_wake_cg=v_wake_cg,
+        )
+        res = np.r_[d[6:9] - a_req, d[9:12], out["res"].ravel()]
+        return x, omega, out, lam, lam_int, v_wake_cg, res
+
+    z0 = np.zeros(6 + 3 * c.N)
+    z0[:6] = [0.0, -0.01, 1.0, 0.0, 0.0, 0.0]
+    z0[6::3] = lam_hov
+    lb = np.full(6 + 3 * c.N, -np.inf)
+    ub = np.full(6 + 3 * c.N, np.inf)
+    lb[6::3] = 1e-4
+
+    sol = least_squares(lambda z: evaluate(z)[6], z0, bounds=(lb, ub), x_scale="jac", xtol=1e-12, ftol=1e-12)
+    return evaluate(sol.x)
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +85,8 @@ def trim(c, speed=0.0, psi_dot=0.0, wind=(0.0, 0.0, 0.0), dod=None):
     dod = c.DOD_FULL if dod is None else dod
     wind = np.array(wind, dtype=float)
     psi_dot = float(psi_dot)
-    x, omega, thrust, q, res = _solve_aero_equilibrium(c, vel, psi_dot, wind)
+    x, omega, out, lam, lam_int, v_wake_cg, res = _solve_aero_equilibrium(c, vel, psi_dot, wind)
+    thrust, q = out["thrust"], out["q_aero"]
 
     # Steady motor current & voltage, then iterate V_batt = OCV - I * R_pack
     load = q + c.KT * c.MOTOR_I_IDLE
@@ -78,8 +101,8 @@ def trim(c, speed=0.0, psi_dot=0.0, wind=(0.0, 0.0, 0.0), dod=None):
     p_shaft = q * omega
     power = p_shaft.sum()
     speed_mag = float(np.linalg.norm(vel))
-    drag = float(np.linalg.norm(plant.drag_body(
-        c, plant.rotation_matrix(*x[3:6]).T @ (vel - wind), c.RHO)))
+    body_air = plant.rotation_matrix(*x[3:6]).T @ (vel - wind) - v_wake_cg
+    drag = float(np.linalg.norm(plant.drag_body(c, body_air, c.RHO)))
 
     return dict(
         speed=speed_mag, vel=vel, psi_dot=psi_dot, x=x, omega=omega, rpm=omega * 30 / np.pi,
@@ -89,6 +112,8 @@ def trim(c, speed=0.0, psi_dot=0.0, wind=(0.0, 0.0, 0.0), dod=None):
         residual=float(np.abs(res).max()),
         feasible=bool(np.abs(res).max() < 1e-4 and throttle.max() <= 1 and current <= c.BATT_I_MAX),
         drag=drag,
+        lam=lam, lam_int=lam_int, v_wake_cg=v_wake_cg,
+        hub_forces=out["hub_forces"], hub_moments=out["hub_moments"],
     )
 
 
