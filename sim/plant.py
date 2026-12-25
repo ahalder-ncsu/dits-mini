@@ -254,36 +254,55 @@ def step(c, s, throttle, armed=True, wind=(0.0, 0.0, 0.0)):
     rho = density(c.FIELD_ELEVATION_M - x[2], c.SEA_LEVEL_DENSITY, c.SEA_LEVEL_TEMP_C, c.GRAVITY)
     R = rotation_matrix(*x[3:6])
     body_vel = ((x[6:9] - wind) @ R) if wind.ndim == 2 else R.T @ (x[6:9] - wind)
-    if getattr(c, "WAKE_INTERACTION", True) or getattr(c, "WAKE_CG_DRAG", True):
-        lam_int, v_wake_cg = inflow.rotor_interference(c, lam_prev, body_vel, x[9:12], s.omega)
-        if not getattr(c, "WAKE_INTERACTION", True):
-            lam_int = np.zeros((c.N, 3))
-        if not getattr(c, "WAKE_CG_DRAG", True):
-            v_wake_cg = np.zeros(3)
-    else:
-        lam_int, v_wake_cg = np.zeros((c.N, 3)), np.zeros(3)
-
-    # 2. Rotor aerodynamics (3-state Pitt-Peters + analytical BET), motor/ESC, and battery sag
     powered = bool(armed) and not s.cutoff
-    out_now = inflow.inflow_rhs(c, lam_prev, body_vel, x[9:12], s.omega, rho, lam_int=lam_int)
-    q_now = out_now["q_aero"]
-    omega, current, d_eff, i_motor = motor_step(c, throttle, s.v_batt, s.omega, q_now, powered, dt)
-    dod, v_batt, cutoff = battery_step(c, current, s.dod, s.cutoff, dt)
-    lam_next = inflow.step_inflow(c, lam_prev, body_vel, x[9:12], omega, rho, dt, lam_int=lam_int)
-    out = inflow.inflow_rhs(c, lam_next, body_vel, x[9:12], omega, rho, lam_int=lam_int)
 
-    # 3. Full hub forces (T, H) & moments (Mx, My, Q_aero + spin-up) summed at CG
-    spinning = omega >= 1.0
-    thrust = np.where(spinning, out["thrust"], 0.0)
-    q_aero = np.where(spinning, out["q_aero"], 0.0)
-    hub_forces = np.where(spinning[:, None], out["hub_forces"], 0.0)
-    hub_moments = np.where(spinning[:, None], out["hub_moments"], 0.0)
+    if getattr(c, "ROTOR_MODEL", "dynamic_inflow") == "bemt":
+        mu2, lam_c = rotor_inflow(c, body_vel, x[9:12], s.omega)
+        active = (s.omega >= c.OMEGA_LOW) & powered
+        ct, cp = rotor_coefficients(c, np.where(active, mu2, 0.0), np.where(active, lam_c, 0.0))
+        _, q_now = rotor_loads(c, ct, cp, s.omega, rho)
+        omega, current, d_eff, i_motor = motor_step(c, throttle, s.v_batt, s.omega, q_now, powered, dt)
+        dod, v_batt, cutoff = battery_step(c, current, s.dod, s.cutoff, dt)
+        thrust, q_aero = rotor_loads(c, ct, cp, omega, rho)
+        q_body = q_aero + (c.I_ROTOR * (omega - s.omega) / dt if c.ROTOR_SPINUP_TORQUE else 0.0)
+        torque = np.array([-np.sum(c.HUB_Y * thrust), np.sum(c.HUB_X * thrust), np.sum(c.ROTOR_DIR * q_body)])
+        total = float(np.sum(thrust))
+        lam_next = np.zeros((c.N, 3))
+        lam_int = np.zeros((c.N, 3))
+        v_wake_cg = np.zeros(3)
+        hub_forces = np.column_stack([np.zeros(c.N), np.zeros(c.N), -thrust])
+        hub_moments = np.column_stack([np.zeros(c.N), np.zeros(c.N), c.ROTOR_DIR * q_aero])
+        force_body = None
+    else:
+        if getattr(c, "WAKE_INTERACTION", True) or getattr(c, "WAKE_CG_DRAG", True):
+            lam_int, v_wake_cg = inflow.rotor_interference(c, lam_prev, body_vel, x[9:12], s.omega)
+            if not getattr(c, "WAKE_INTERACTION", True):
+                lam_int = np.zeros((c.N, 3))
+            if not getattr(c, "WAKE_CG_DRAG", True):
+                v_wake_cg = np.zeros(3)
+        else:
+            lam_int, v_wake_cg = np.zeros((c.N, 3)), np.zeros(3)
 
-    force_body = hub_forces.sum(axis=0)
-    q_body = q_aero + (c.I_ROTOR * (omega - s.omega) / dt if c.ROTOR_SPINUP_TORQUE else 0.0)
-    torque = np.cross(c.HUB_POS, hub_forces).sum(axis=0) + hub_moments.sum(axis=0)
-    torque[2] = np.sum(c.ROTOR_DIR * q_body)
-    total = float(np.sum(thrust))
+        # 2. Rotor aerodynamics (3-state Pitt-Peters + analytical BET), motor/ESC, and battery sag
+        out_now = inflow.inflow_rhs(c, lam_prev, body_vel, x[9:12], s.omega, rho, lam_int=lam_int)
+        q_now = out_now["q_aero"]
+        omega, current, d_eff, i_motor = motor_step(c, throttle, s.v_batt, s.omega, q_now, powered, dt)
+        dod, v_batt, cutoff = battery_step(c, current, s.dod, s.cutoff, dt)
+        lam_next = inflow.step_inflow(c, lam_prev, body_vel, x[9:12], omega, rho, dt, lam_int=lam_int)
+        out = inflow.inflow_rhs(c, lam_next, body_vel, x[9:12], omega, rho, lam_int=lam_int)
+
+        # 3. Full hub forces (T, H) & moments (Mx, My, Q_aero + spin-up) summed at CG
+        spinning = omega >= 1.0
+        thrust = np.where(spinning, out["thrust"], 0.0)
+        q_aero = np.where(spinning, out["q_aero"], 0.0)
+        hub_forces = np.where(spinning[:, None], out["hub_forces"], 0.0)
+        hub_moments = np.where(spinning[:, None], out["hub_moments"], 0.0)
+
+        force_body = hub_forces.sum(axis=0)
+        q_body = q_aero + (c.I_ROTOR * (omega - s.omega) / dt if c.ROTOR_SPINUP_TORQUE else 0.0)
+        torque = np.cross(c.HUB_POS, hub_forces).sum(axis=0) + hub_moments.sum(axis=0)
+        torque[2] = np.sum(c.ROTOR_DIR * q_body)
+        total = float(np.sum(thrust))
 
     # 4. 6-DOF RK4 rigid-body integration and ground contact
     k1 = derivative(c, x, total, torque, wind_cg, rho, body_force=force_body, v_wake_cg=v_wake_cg)

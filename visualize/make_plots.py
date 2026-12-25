@@ -14,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import freqs, welch
-from sim import config, environment, missions, plant, rotor_fit
+from sim import config, environment, inflow, missions, plant, rotor_fit
 from sim.controller import gains_at, load_gains
 from solver.trim import trim
 
@@ -29,6 +29,9 @@ def results_folder():
 
 
 def save(fig, path):
+    for ax in fig.axes:
+        if not getattr(ax, "_skip_grid", False):
+            ax.grid(True, which="both", alpha=0.35)
     fig.tight_layout()
     fig.savefig(path, dpi=100)
     plt.close(fig)
@@ -187,17 +190,47 @@ def _trim_sweep(c):
 
 
 def drag_plot(c, out, trim_rows=None):
-    """Plot flat-plate drag vs airspeed with best-L/De cruise and weight-fraction lines."""
+    """Plot drag vs airspeed with and without wake CG drag, best-L/De cruise, and L/D lines."""
     rows = trim_rows if trim_rows is not None else _trim_sweep(c)
     cruise = max(rows, key=lambda r: r["lde"])
     v_cruise = cruise["speed"]
     weight = c.MASS * c.GRAVITY
+    hover = rows[0]
+    omega_hov, lam_hov = hover["omega"], hover["lam"]
+
+    x_rows = [r for r in rows if r["speed"] <= 25.0]
+    v_x = [r["speed"] for r in x_rows]
+    d_x_wake = [r["drag"] for r in x_rows]
+    d_x_nowake = [
+        float(np.linalg.norm(plant.drag_body(c, plant.rotation_matrix(*r["x"][3:6]).T @ r["vel"], c.RHO)))
+        for r in x_rows
+    ]
 
     v = np.linspace(0, 25, 120)
+    d_y_wake, d_y_nowake = [], []
+    d_z_wake, d_z_nowake = [], []
+    for s in v:
+        dy0 = -plant.drag_body(c, [0.0, float(s), 0.0], c.RHO)[1]
+        roll = float(np.arctan2(dy0, weight))
+        bv_y = plant.rotation_matrix(roll, 0.0, 0.0).T @ np.array([0.0, float(s), 0.0])
+        vw_y = inflow.offdisk_velocity(c, lam_hov, bv_y, np.zeros(3), omega_hov, np.zeros((1, 3)))[0]
+        d_y_wake.append(float(np.linalg.norm(plant.drag_body(c, bv_y - vw_y, c.RHO))))
+        d_y_nowake.append(float(np.linalg.norm(plant.drag_body(c, bv_y, c.RHO))))
+
+        bv_z = np.array([0.0, 0.0, -float(s)])
+        vw_z = inflow.offdisk_velocity(c, lam_hov, bv_z, np.zeros(3), omega_hov, np.zeros((1, 3)))[0]
+        d_z_wake.append(float(np.linalg.norm(plant.drag_body(c, bv_z - vw_z, c.RHO))))
+        d_z_nowake.append(float(np.linalg.norm(plant.drag_body(c, bv_z, c.RHO))))
+
     fig, ax = plt.subplots(figsize=(8, 5))
-    for i, name in enumerate(("x (forward)", "y (side)", "z (vertical)")):
-        ax.plot(v, [-plant.drag_body(c, np.eye(3)[i] * s, c.RHO)[i] for s in v],
-                label=f"{name}, A={c.DRAG_AREA[i]:.3f} m2")
+    for i, (name, vv, dw, dnw) in enumerate((
+        ("x (forward)", v_x, d_x_wake, d_x_nowake),
+        ("y (side)", v, d_y_wake, d_y_nowake),
+        ("z (vertical)", v, d_z_wake, d_z_nowake),
+    )):
+        line, = ax.plot(vv, dw, label=f"{name}, A={c.DRAG_AREA[i]:.3f} m2")
+        ax.plot(vv, dnw, "--", color=line.get_color())
+    ax.plot([], [], "k--", label="without wake CG drag")
 
     for denom, lbl in ((1, "W"), (2, "W/2"), (4, "W/4"), (6, "W/6"), (8, "W/8")):
         y = weight / denom
@@ -206,8 +239,9 @@ def drag_plot(c, out, trim_rows=None):
 
     ax.axvline(v_cruise, color="k", ls="--", lw=1.2,
                label=f"cruise best L/De = {cruise['lde']:.2f} @ {v_cruise:.0f} m/s")
-    ax.plot(v_cruise, -plant.drag_body(c, [v_cruise, 0, 0], c.RHO)[0], "r*", ms=10, zorder=5)
-    ax.set(xlabel="air speed [m/s]", ylabel="drag [N]", title=f"Flat-plate drag & L/D lines [hash {c.HASH}]")
+    ax.plot(v_cruise, cruise["drag"], "r*", ms=10, zorder=5)
+    ax.set(xlabel="air speed [m/s]", ylabel="drag [N]",
+           title=f"Flat-plate drag (solid: with wake, dashed: no wake) & L/D [hash {c.HASH}]")
     ax.legend(fontsize=8, loc="upper left")
     save(fig, out / "drag.png")
 
@@ -271,6 +305,7 @@ def trim_plots(c, out, trim_rows=None):
            title=f"Performance Check: Hover & Cruise [hash {c.HASH}]")
     ax.yaxis.label.set_color("b")
     right = ax.twinx()
+    right._skip_grid = True
     right.plot(v, get("p_aero"), "r", label="aero power")
     right.plot(cruise["speed"], cruise["p_aero"], "r*", ms=10)
     right.set_ylabel("aerodynamic (rotor shaft) power [W]", color="r")
@@ -339,9 +374,17 @@ def history_figure(log, path, title):
     axs[3, 0].set_ylabel("battery voltage [V]")
     axs[3, 1].plot(t, log["i_batt"])
     axs[3, 1].set_ylabel("battery current [A]")
-    axs[4, 1].plot(t, log["p_elec"].sum(1), label="motors, electrical")
-    axs[4, 1].plot(t, log["p_shaft"].sum(1), label="rotors, shaft")
-    axs[4, 1].plot(t, log["v_batt"] * log["i_batt"], label="battery")
+
+    dt = float(t[1] - t[0]) if len(t) > 1 else 0.01
+    p_elec_tot = log["p_elec"].sum(1)
+    p_shaft_tot = log["p_shaft"].sum(1)
+    p_batt = log["v_batt"] * log["i_batt"]
+    e_elec = float(np.sum(p_elec_tot) * dt / 3600.0)
+    e_shaft = float(np.sum(p_shaft_tot) * dt / 3600.0)
+    e_batt = float(np.sum(p_batt) * dt / 3600.0)
+    axs[4, 1].plot(t, p_elec_tot, label=f"motors, electrical ({e_elec:.1f} Wh)")
+    axs[4, 1].plot(t, p_shaft_tot, label=f"rotors, shaft ({e_shaft:.1f} Wh)")
+    axs[4, 1].plot(t, p_batt, label=f"battery ({e_batt:.1f} Wh)")
     axs[4, 1].set_ylabel("total power [W]")
     axs[4, 1].legend(fontsize=7)
     for ax in axs[-1]:
@@ -359,12 +402,14 @@ def mission_plots(c, gains, out, mission_names=None):
         writer = csv.writer(f)
         writer.writerow([
             "mission", "name", "result", "failed_checks",
-            "pos_err_m", "vel_err_mps", "att_err_deg", "rate_err_dps", "extra_info",
+            "pos_err_m", "pos_tol", "vel_err_mps", "vel_tol",
+            "att_err_deg", "att_tol", "rate_err_dps", "rate_tol", "extra_info",
         ])
         for name in names:
             log = missions.run(c, g, name, intensity_pct=0.0 if name != "M13" else None)
             chk = missions.check(c, name, log)
             pos_e, vel_e, att_e, rate_e = missions.state_errors(name, log)
+            pos_tol, vel_tol, att_tol, rate_tol = missions.error_tolerances(name)
             extra = missions.metrics(c, name, log)
             failed = [k for k, ok in chk.items() if not ok]
             res = "FAIL" if failed else "PASS"
@@ -372,10 +417,46 @@ def mission_plots(c, gains, out, mission_names=None):
 
             writer.writerow([
                 name, missions.MISSIONS[name]["name"], res, " ".join(failed),
-                f"{pos_e:.4f}", f"{vel_e:.4f}", f"{att_e:.4f}", f"{rate_e:.4f}", extra_str,
+                f"{pos_e:.4f}", pos_tol, f"{vel_e:.4f}", vel_tol,
+                f"{att_e:.4f}", att_tol, f"{rate_e:.4f}", rate_tol, extra_str,
             ])
-            history_figure(log, out / f"mission_{name}.png",
-                           f"{name}: {missions.MISSIONS[name]['name']} [hash {c.HASH}]")
+
+            if name == "M13":
+                history_figure(
+                    log, out / "mission_M13.png",
+                    f"M13: {missions.MISSIONS[name]['name']} (hub + CG turbulence) [hash {c.HASH}]",
+                )
+                log_cg = missions.run(c, g, "M13", per_hub_wind=False)
+                history_figure(
+                    log_cg, out / "mission_M13_cg_turbulence.png",
+                    f"M13: {missions.MISSIONS[name]['name']} (CG-only turbulence) [hash {c.HASH}]",
+                )
+            elif name == "M14":
+                log_bemt = missions.run(
+                    c, g, "M14", intensity_pct=0.0,
+                    rotor_model="bemt", wake_interaction=False, wake_cg_drag=False,
+                )
+                history_figure(
+                    log_bemt, out / "mission_M14_bemt.png",
+                    f"M14: {missions.MISSIONS[name]['name']} (BEMT) [hash {c.HASH}]",
+                )
+                log_di = missions.run(
+                    c, g, "M14", intensity_pct=0.0,
+                    rotor_model="dynamic_inflow", dynamic_inflow=True,
+                    wake_interaction=False, wake_cg_drag=False,
+                )
+                history_figure(
+                    log_di, out / "mission_M14_dynamic_inflow.png",
+                    f"M14: {missions.MISSIONS[name]['name']} (dynamic inflow) [hash {c.HASH}]",
+                )
+                history_figure(
+                    log, out / "mission_M14.png",
+                    f"M14: {missions.MISSIONS[name]['name']} (dynamic inflow + wake) [hash {c.HASH}]",
+                )
+            else:
+                history_figure(log, out / f"mission_{name}.png",
+                               f"{name}: {missions.MISSIONS[name]['name']} [hash {c.HASH}]")
+
             fail_tag = f" [{' '.join(failed)}]" if failed else ""
             print(f"{name:4s} {res:4s}{fail_tag}  {extra_str}")
 

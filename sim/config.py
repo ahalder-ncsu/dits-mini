@@ -1,5 +1,7 @@
 """Load an aircraft configuration file, validate inputs, and compute derived constants."""
+import csv
 import hashlib
+import json
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,11 +124,56 @@ def _derive_airframe_and_hover(c):
 
 
 # ---------------------------------------------------------------------------
-# Task 5: Compute input hash to detect out-of-date gains JSON files
+# Task 5: Compute semantic input hash to detect mismatched model properties
 # ---------------------------------------------------------------------------
+_HASH_IGNORE = frozenset({
+    "NAME", "STAND_CSV",
+    "FUSELAGE_LENGTH", "FUSELAGE_WIDTH",
+    "ALPHA", "PILOT_SPEED",
+    "WIND_STEADY_NED", "WIND_REF_HEIGHT_M", "WIND_SHEAR_EXP", "AGL_FLOOR_M",
+    "TURBULENCE_PCT", "WIND_SEED",
+})
+
+
+def _canonicalize(val):
+    """Convert Python/NumPy values into a canonical JSON-serializable structure."""
+    if isinstance(val, np.ndarray):
+        return [_canonicalize(x) for x in val.tolist()]
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _canonicalize(v) for k, v in sorted(val.items())}
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return float(val)
+    return str(val) if not isinstance(val, (str, type(None))) else val
+
+
+def _canonical_csv(csv_path):
+    """Parse stand CSV ignoring comments, blank lines, whitespace, and line endings."""
+    rows = []
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.reader(line for line in f if line.strip() and not line.lstrip().startswith("#")):
+            parsed = []
+            for cell in row:
+                s = cell.strip()
+                try:
+                    parsed.append(float(s.rstrip("%")))
+                except ValueError:
+                    parsed.append(s.lower())
+            rows.append(parsed)
+    return rows
+
+
 def _compute_hash(values, csv_path):
-    raw = repr(sorted((k, str(v)) for k, v in values.items())).encode()
-    raw += csv_path.read_bytes().replace(b"\r\n", b"\n")
+    payload = {
+        "model": {k: _canonicalize(v) for k, v in sorted(values.items()) if k not in _HASH_IGNORE},
+        "stand": _canonical_csv(csv_path),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]
 
 

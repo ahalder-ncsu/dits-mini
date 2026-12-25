@@ -151,9 +151,6 @@ AXIS_SPECS = {
     "alt":   {"drb_min": [1.4, 2.2, 3.2], "bw_min": [1.8, 2.8, 4.0], "tau_p_max": [0.14, 0.12, 0.10], "T_vib_max": [-18, -18, -18], "vib_thr_max": [0.025, 0.025, 0.025], "wc_ref": [2.5, 4.0, 5.8]},
 }
 
-# Stage 2 outer-loop nonlinear bisection constraints
-OPT_THR_MAX, OPT_THR_MIN = 0.85, 0.25         # Allowed throttle envelope during Stage 2 manoeuvres
+# Stage 3 mission-limit bisection constraints
+OPT_THR_MAX, OPT_THR_MIN = 0.85, 0.25         # Allowed throttle envelope during M2 yaw bisection
 OPT_CURRENT_FRAC = 0.90                       # Max allowed fraction of BATT_I_MAX
-TILT_ENV_FRAC = 0.90                          # Max allowed fraction of TILT_MAX for outer-loop commands
-POS_STEP_M = 3.0                              # Position step size used to bisect KP_POS [m]
-ZETA_POS_MIN = 0.80                           # Minimum outer-loop position damping ratio

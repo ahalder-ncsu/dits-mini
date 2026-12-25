@@ -179,6 +179,8 @@ def optimize_axis(c, axis, tier, lin):
     """Optimize 3 LQR weights for one inner axis and tier (or numeric alpha)."""
     trace = []
 
+def _inner_problem(c, axis, tier, lin):
+    """Build evaluator, grid start, and 3 Nelder-Mead phase specs for one inner axis."""
     def evaluate(x):
         K = lqr(c, x, lin["d"][axis], lin["tau"])
         m = analyse(c, axis, K, lin)
@@ -190,28 +192,48 @@ def optimize_axis(c, axis, tier, lin):
 
     grid = [np.array([a, b, g]) for a in np.linspace(0, 4, 5)
             for b in np.linspace(-1.5, 2, 5) for g in np.linspace(-2.5, 0.5, 4)]
-    start = x = min(grid, key=lambda y: 1e3 * evaluate(y)[0] + 50 * evaluate(y)[1] + evaluate(y)[2])
+    start = min(grid, key=lambda y: 1e3 * evaluate(y)[0] + 50 * evaluate(y)[1] + evaluate(y)[2])
     phases = [
         (lambda h, s, J: h * h + 1e-3 * s + 1e-5 * J, 60, 1e-5),
         (lambda h, s, J: s + 500 * h * h + 50 * h + 1e-3 * J, 100, 1e-4),
         (lambda h, s, J: J + 2000 * h * h + 100 * h + 500 * s * s + 40 * s, 140, 1e-4),
     ]
-    for i, (cost, iterations, tol) in enumerate(phases):
-        def record(y, phase=i + 1):
-            h, s, J = evaluate(y)[:3]
-            trace.append((phase, J, h, s))
+    return evaluate, start, phases
 
-        if i == 0 and evaluate(x)[0] <= 1e-6:
-            continue
-        x = minimize(lambda y: cost(*evaluate(y)[:3]), x, method="Nelder-Mead",
-                     bounds=[c.LOG_Q_BOUNDS] * 3, callback=record,
-                     options=dict(maxiter=iterations, xatol=5e-3, fatol=tol)).x
 
+def _run_inner_phase(c, evaluate, x, trace, phase_idx, phase_spec):
+    """Run one Nelder-Mead phase (0=hard, 1=soft, 2=objective) and return updated x."""
+    cost, iterations, tol = phase_spec
+    if phase_idx == 0 and evaluate(x)[0] <= 1e-6:
+        return x
+
+    def record(y):
+        h, s, J = evaluate(y)[:3]
+        trace.append((phase_idx + 1, J, h, s))
+
+    return minimize(
+        lambda y: cost(*evaluate(y)[:3]), x, method="Nelder-Mead",
+        bounds=[c.LOG_Q_BOUNDS] * 3, callback=record,
+        options=dict(maxiter=iterations, xatol=5e-3, fatol=tol),
+    ).x
+
+
+def _finish_inner(c, evaluate, start, x, trace):
+    """Package Stage 1 result dictionary for one (axis, tier)."""
     hard, soft, J, K, m, rows = evaluate(x)
     lo, hi = c.LOG_Q_BOUNDS
     at_bound = [n for n, v in zip(("q_pos", "q_rate", "q_act"), x) if v - lo < 0.02 or hi - v < 0.02]
     return dict(K=K, log_q=x, start_K=evaluate(start)[3], start_log_q=start, J=J, trace=trace,
                 rows=rows, at_bound=at_bound, hard=hard, soft=soft, metrics=m)
+
+
+def optimize_axis(c, axis, tier, lin):
+    """Optimize 3 LQR weights for one inner axis and tier (or numeric alpha)."""
+    evaluate, start, phases = _inner_problem(c, axis, tier, lin)
+    x, trace = start, []
+    for i, spec in enumerate(phases):
+        x = _run_inner_phase(c, evaluate, x, trace, i, spec)
+    return _finish_inner(c, evaluate, start, x, trace)
 
 
 # ---------------------------------------------------------------------------
@@ -408,19 +430,40 @@ def mission_limits(c, g):
 # ---------------------------------------------------------------------------
 # Task 5: Full Optimization Pipeline, Report & SHA-Stamped Plots
 # ---------------------------------------------------------------------------
-def optimize(c, verbose=True):
+def optimize(c, verbose=True, progress=None):
     """Run Stage 1 (inner LQR), Stage 2 (outer CONDUIT), and Stage 3 (M1/M2 limits)."""
+    def report(stage, frac):
+        if progress is not None:
+            progress(stage, float(frac))
+
     lin = linear_plant(c)
+    pairs = [(axis, tier) for axis in AXES for tier in TIERS]
+    state = {}
+    for idx, (axis, tier) in enumerate(pairs):
+        report("hard", 0.12 * idx / len(pairs))
+        evaluate, start, phases = _inner_problem(c, axis, tier, lin)
+        state[axis, tier] = [evaluate, start, phases, start, []]
+
+    for phase_idx, stage, base_f, span_f in (
+        (0, "hard", 0.12, 0.13),
+        (1, "soft", 0.25, 0.25),
+        (2, "objective", 0.50, 0.12),
+    ):
+        for idx, key in enumerate(pairs):
+            report(stage, base_f + span_f * idx / len(pairs))
+            ev, start, phases, x, trace = state[key]
+            state[key][3] = _run_inner_phase(c, ev, x, trace, phase_idx, phases[phase_idx])
+
     results = {}
-    for axis in AXES:
-        for tier in TIERS:
-            results[axis, tier] = optimize_axis(c, axis, tier, lin)
-            if verbose:
-                r = results[axis, tier]
-                print(f"{axis:5s} {tier:7s} J={r['J']:.3f} hard={r['hard']:.3f} soft={r['soft']:.3f} at_bound={r['at_bound']}")
+    for axis, tier in pairs:
+        ev, start, _, x, trace = state[axis, tier]
+        r = results[axis, tier] = _finish_inner(c, ev, start, x, trace)
+        if verbose:
+            print(f"{axis:5s} {tier:7s} J={r['J']:.3f} hard={r['hard']:.3f} soft={r['soft']:.3f} at_bound={r['at_bound']}")
 
     anchors, outer_res, yaw_reports = {}, {}, {}
-    for alpha, tier in zip(ALPHAS, TIERS):
+    for idx, (alpha, tier) in enumerate(zip(ALPHAS, TIERS)):
+        report("objective", 0.62 + 0.13 * idx / len(TIERS))
         g = {f"K_{a.upper()}": results[a, tier]["K"] for a in AXES}
         g["TAU_ACT"] = lin["tau"]
         out = optimize_outer_conduit(c, tier, g["K_ROLL"], g["K_PITCH"], lin)
@@ -434,6 +477,7 @@ def optimize(c, verbose=True):
                   f"wc_out={out['metrics']['wc']:.2f} dm={out['metrics']['disk_margin']:.2f} "
                   f"CLIMB={g['PILOT_CLIMB_SPEED']:.2f} YAW_RATE={np.degrees(g['YAW_RATE_MAX']):.1f}deg/s ({yaw_reports[tier]['status']})")
 
+    report("objective", 0.75)
     return dict(hash=c.HASH, anchors=anchors), results, outer_res, yaw_reports, lin
 
 
@@ -447,18 +491,25 @@ def _plot_kp_kd_constraints(c, folder, results, outer_res, gains, lin):
 
     for ax, panel in zip(axs.ravel(), panels):
         if panel != "outer_pos":
-            ka_nom = float(results[panel, "nominal"]["K"][2])
             k_pts = np.array([gains_at(gains, a)[f"K_{panel.upper()}"] for a in alphas_fine])
-            k1_min, k1_max = max(0.05, 0.3 * k_pts[:, 0].min()), 1.8 * k_pts[:, 0].max()
-            k2_min, k2_max = max(0.05, 0.3 * k_pts[:, 1].min()), 1.8 * k_pts[:, 1].max()
-            K1g, K2g = np.meshgrid(np.linspace(k1_min, k1_max, 28), np.linspace(k2_min, k2_max, 28))
+            k1_min, k1_max = max(0.05, 0.25 * k_pts[:, 0].min()), 2.2 * k_pts[:, 0].max()
+            k2_min, k2_max = max(0.05, 0.25 * k_pts[:, 1].min()), 2.2 * k_pts[:, 1].max()
+            K1g, K2g = np.meshgrid(np.linspace(k1_min, k1_max, 24), np.linspace(k2_min, k2_max, 24))
+            ka_max = max(0.8, 3.0 * float(k_pts[:, 2].max()))
+            ka_grid = np.unique(np.r_[np.linspace(0.0, ka_max, 15), k_pts[:, 2]])
 
-            keys = ("dm", "drp", "zmin", "zeff", "tvib", "noise", "drb", "bw")
+            keys = ("dm", "drp", "zmin", "zeff", "tvib", "noise", "drb", "bw", "mreal")
             Z = {k: np.zeros_like(K1g) for k in keys}
             sp_nom = {k: v[1] for k, v in c.AXIS_SPECS[panel].items()}
             for i in range(K1g.shape[0]):
                 for j in range(K1g.shape[1]):
-                    m = analyse(c, panel, [K1g[i, j], K2g[i, j], ka_nom], lin)
+                    best_score, m = None, None
+                    for ka in ka_grid:
+                        cand = analyse(c, panel, [K1g[i, j], K2g[i, j], float(ka)], lin)
+                        hard = max(r[3] for r in constraints(c, panel, "nominal", cand) if r[4])
+                        score = (hard, inner_objective(c, panel, "nominal", cand))
+                        if best_score is None or score < best_score:
+                            best_score, m = score, cand
                     Z["dm"][i, j] = m["disk_margin"]
                     Z["drp"][i, j] = m["drp_db"]
                     Z["zmin"][i, j] = m["zeta_min"]
@@ -467,9 +518,11 @@ def _plot_kp_kd_constraints(c, folder, results, outer_res, gains, lin):
                     Z["noise"][i, j] = m["throttle_noise"]
                     Z["drb"][i, j] = m["drb"]
                     Z["bw"][i, j] = m["bw"]
+                    Z["mreal"][i, j] = m["max_real"]
 
             feas = (
-                (Z["dm"] >= c.DISK_MARGIN_MIN) & (Z["drp"] <= c.DRP_MAX_DB)
+                (Z["mreal"] <= -0.05)
+                & (Z["dm"] >= c.DISK_MARGIN_MIN) & (Z["drp"] <= c.DRP_MAX_DB)
                 & (Z["zmin"] >= c.ZETA_MIN) & (Z["zeff"] <= c.ZETA_EFF_MAX)
                 & (Z["tvib"] <= sp_nom["T_vib_max"]) & (Z["noise"] <= sp_nom["vib_thr_max"])
             )
@@ -492,7 +545,8 @@ def _plot_kp_kd_constraints(c, folder, results, outer_res, gains, lin):
             for a, tier, mk in zip(ALPHAS, TIERS, ("o", "s", "^")):
                 pt = gains_at(gains, a)[f"K_{panel.upper()}"]
                 ax.plot(pt[0], pt[1], marker=mk, ms=8, label=f"{tier} (a={a})")
-            ax.set(title=f"{panel} (Ka_nom={ka_nom:.3f})", xlabel="Kp (K1)", ylabel="Kd (K2)")
+            ax.set(title=f"{panel} (best Ka in [0, {ka_max:.2f}])", xlabel="Kp (K1)", ylabel="Kd (K2)")
+            ax.grid(True, alpha=0.3)
             ax.legend(fontsize=6.5, loc="best")
         else:
             kp_pts = np.array([gains_at(gains, a)["KP_POS"] for a in alphas_fine])
@@ -539,6 +593,7 @@ def _plot_kp_kd_constraints(c, folder, results, outer_res, gains, lin):
                 pt = gains_at(gains, a)
                 ax.plot(pt["KP_POS"], pt["KD_POS"], marker=mk, ms=8, label=f"{tier} (a={a})")
             ax.set(title="outer position (closed inner nominal)", xlabel="KP_POS", ylabel="KD_POS")
+            ax.grid(True, alpha=0.3)
             ax.legend(fontsize=6.5, loc="best")
 
     axs.ravel()[-1].axis("off")
@@ -597,12 +652,17 @@ def _plot_inner_objective_vs_alpha(c, folder, gains, lin):
     plt.close(fig)
 
 
-def write_report(c, folder, results, outer_res, yaw_reports, gains, lin):
+def write_report(c, folder, results, outer_res, yaw_reports, gains, lin, progress=None):
     """Write markdown summary report and all SHA-stamped optimizer diagnostic plots."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    def report(frac):
+        if progress is not None:
+            progress("plot making", float(frac))
+
+    report(0.76)
     folder.mkdir(parents=True, exist_ok=True)
     text = [
         "# Optimizer Report",
@@ -637,7 +697,7 @@ def write_report(c, folder, results, outer_res, yaw_reports, gains, lin):
     (folder / "report.md").write_text("\n".join(text) + "\n", encoding="utf-8")
 
     # 1. Stage 1 Nelder-Mead traces
-    for key, label in ((1, "objective J"), (2, "hard violation"), (3, "soft violation")):
+    for idx_k, (key, label) in enumerate(((1, "objective J"), (2, "hard violation"), (3, "soft violation"))):
         fig, axs = plt.subplots(4, 3, figsize=(13, 11))
         for i, axis in enumerate(AXES):
             for j, tier in enumerate(TIERS):
@@ -647,10 +707,12 @@ def write_report(c, folder, results, outer_res, yaw_reports, gains, lin):
                     for k in np.flatnonzero(np.diff(tr[:, 0])):
                         axs[i, j].axvline(k, color="gray", ls=":")
                 axs[i, j].set(title=f"{axis} {tier}", xlabel="iteration", ylabel=label)
+                axs[i, j].grid(True, alpha=0.3)
         fig.suptitle(f"Stage 1 Inner-Loop Trace ({label}) [hash {c.HASH}]")
         fig.tight_layout()
         fig.savefig(folder / f"trace_{label.split()[0]}.png", dpi=90)
         plt.close(fig)
+        report(0.78 + 0.04 * (idx_k + 1))
 
     # 2. Stage 2 outer CONDUIT trace + Stage 3 M2 yaw bisection
     fig, axs = plt.subplots(2, 3, figsize=(13, 7))
@@ -660,19 +722,24 @@ def write_report(c, folder, results, outer_res, yaw_reports, gains, lin):
             axs[0, j].plot(tr[:, 1], label="J_out")
             axs[0, j].plot(tr[:, 2], label="hard")
         axs[0, j].set(title=f"outer CONDUIT ({tier})", xlabel="iteration")
+        axs[0, j].grid(True, alpha=0.3)
         axs[0, j].legend(fontsize=7)
         r = yaw_reports[tier]
         for idx_t, (val, failed) in enumerate(r["history"]):
             axs[1, j].plot(idx_t, np.degrees(val), "rx" if failed else "go")
         axs[1, j].set(title=f"M2 YAW_RATE_MAX ({tier})", xlabel="bisection trial", ylabel="deg/s")
+        axs[1, j].grid(True, alpha=0.3)
     fig.suptitle(f"Stage 2 Outer CONDUIT & Stage 3 M2 Yaw Bisection [hash {c.HASH}]")
     fig.tight_layout()
     fig.savefig(folder / "stage2_bisection.png", dpi=90)
     plt.close(fig)
+    report(0.92)
 
     # 4. New CONDUIT plots: Kp vs Kd constraints & Inner Objective vs Alpha
     _plot_kp_kd_constraints(c, folder, results, outer_res, gains, lin)
+    report(0.96)
     _plot_inner_objective_vs_alpha(c, folder, gains, lin)
+    report(1.00)
 
 
 def main():

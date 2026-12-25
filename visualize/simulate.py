@@ -6,6 +6,12 @@ Then open http://localhost:8080
 import argparse
 import copy
 import csv
+from datetime import datetime
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
 import time
 from collections import deque
 import numpy as np
@@ -13,6 +19,7 @@ import viser.uplot as uplot
 from sim import config, inflow, missions, plant
 from sim.controller import Controller, gains_at, load_gains
 from sim.environment import Wind
+from solver import controller_optimize
 from visualize.input_devices import Inputs
 from visualize.viewer_keys import start_server
 
@@ -194,12 +201,92 @@ def bars(title, values, top, fmt):
     return f"<div style='padding:0 10px;font:11px monospace'><b>{title}</b>{rows}</div>"
 
 
+def _ask_gains_path(mode, initial_dir, default_name):
+    """Open a native file dialog in `initial_dir` in an isolated Tk process."""
+    code = (
+        "import tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        f"d, f = {repr(str(initial_dir))}, {repr(str(default_name))}\n"
+        "ft = [('JSON files', '*.json')]\n"
+        + (
+            "p = filedialog.asksaveasfilename(parent=root, initialdir=d, initialfile=f, "
+            "defaultextension='.json', filetypes=ft, title='Save controller gains JSON')\n"
+            if mode == "save" else
+            "p = filedialog.askopenfilename(parent=root, initialdir=d, filetypes=ft, "
+            "title='Load controller gains JSON')\n"
+        )
+        + "root.destroy()\n"
+        "print(p or '')\n"
+    )
+    out = subprocess.check_output([sys.executable, "-c", code], text=True)
+    chosen = out.strip()
+    return Path(chosen).resolve() if chosen else None
+
+
+def _sha_status_html(c, gains, gains_path):
+    """Render SHA match/mismatch status card for the Viser right panel."""
+    cfg_sha = c.HASH
+    ctrl_sha = str(gains.get("hash", "missing"))
+    fname = gains_path.name if gains_path is not None else "unknown"
+    matched = cfg_sha == ctrl_sha
+    if matched:
+        return (
+            "<div style='font:11.5px/1.4 monospace;padding:6px 8px;border-radius:4px;"
+            "background:#1a7f3722;border:1px solid #22a06b'>"
+            f"<b style='color:#22a06b'>SHA MATCHED</b><br>"
+            f"Config: <code>{cfg_sha}</code><br>"
+            f"Gains ({fname}): <code>{ctrl_sha}</code>"
+            "</div>"
+        )
+    return (
+        "<div style='font:11.5px/1.4 monospace;padding:6px 8px;border-radius:4px;"
+        "background:#d9770626;border:1px solid #f59e0b'>"
+        "<b style='color:#f59e0b'>WARNING: SHA MISMATCH</b><br>"
+        f"Config: <code>{cfg_sha}</code> &ne; Gains ({fname}): <code>{ctrl_sha}</code><br>"
+        "Simulation still runs; re-optimize (Make) or Load matching gains."
+        "</div>"
+    )
+
+
+def _opt_progress_html(stage, frac, note=""):
+    """Render optimizer progress bar across hard, soft, objective, and plot making."""
+    stages = ("hard", "soft", "objective", "plot making")
+    pct = float(np.clip(100.0 * frac, 0.0, 100.0))
+    pills = "".join(
+        f"<span style='flex:1;text-align:center;padding:2px 2px;border-radius:3px;"
+        f"background:{'#2a7de1' if s == stage else ('#22a06b' if stage == 'done' else '#8883')};"
+        f"color:{'#fff' if (s == stage or stage == 'done') else '#aaa'};font-size:10px'>{s}</span>"
+        for s in stages
+    )
+    bar_col = "#22a06b" if stage == "done" else ("#ef4444" if stage == "error" else "#2a7de1")
+    status_txt = note or ("Idle" if stage == "idle" else f"{stage} ({pct:.0f}%)")
+    return (
+        "<div style='font:11px/1.35 monospace;padding:4px 2px'>"
+        f"<div style='display:flex;gap:3px;margin-bottom:4px'>{pills}</div>"
+        f"<div style='background:#8883;height:8px;border-radius:4px;overflow:hidden'>"
+        f"<div style='width:{pct:.1f}%;height:8px;background:{bar_col};transition:width 0.15s'></div></div>"
+        f"<div style='margin-top:3px;color:#ccc;word-break:break-word'>{status_txt}</div>"
+        "</div>"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Task 2: Live Simulator App (Scene, GUI Sliders, 100 Hz Loop, 60 Hz Render)
 # ---------------------------------------------------------------------------
 class App:
-    def __init__(self, c, gains, port):
+    def __init__(self, c, gains, port, aircraft_path=config.DEFAULT_AIRCRAFT, gains_path=None):
         self.c, self.gains = c, gains
+        self.aircraft_path = Path(aircraft_path).resolve()
+        self.gains_path = Path(gains_path).resolve() if gains_path else (config.ROOT / "gains" / f"{c.NAME}.json").resolve()
+        self._config_mtimes = self._read_config_mtimes()
+        self._optimizing = False
+        self._dialog_open = False
+        self._pending_apply = None
+        self._opt_progress = ("idle", 0.0, "Idle")
+        self._opt_dirty = False
         self.server = start_server(port)
         self.inputs = Inputs(has_client=lambda: len(self.server.get_clients()) > 0)
         self.build_scene()
@@ -310,6 +397,13 @@ class App:
                 0.1, round(float(self.c.WAKE_V_THRESH), 2),
             )
 
+        with g.add_folder("Controller SHA"):
+            self.sha_html = g.add_html(_sha_status_html(self.c, self.gains, self.gains_path))
+
+        with g.add_folder("Controller Gains"):
+            self.controller_buttons = g.add_button_group("Controller", ("Make", "Load"))
+            self.opt_progress_html = g.add_html(_opt_progress_html("idle", 0.0, "Idle"))
+
         self.paused = False
         self.colorbar_panel = g.add_panel(visible=False)
         with self.colorbar_panel.add_tab("Wake scale"):
@@ -326,6 +420,7 @@ class App:
         self.reset_tuning_button.on_click(lambda _: self.reset_tuning())
         self.mode.on_update(lambda _: None if self._updating_mode else self.inputs.events.append("reset"))
         self.alpha.on_update(lambda _: self._on_alpha_change())
+        self.controller_buttons.on_click(self._on_controller_button)
 
     def _rebuild_mode_options(self):
         """Build ordered Mode dropdown labels from current per-mission status ('pass'/'fail'/'--')."""
@@ -362,6 +457,88 @@ class App:
             slider.max = bound
             if slider.value > bound:
                 slider.value = bound
+
+    def _read_config_mtimes(self):
+        """Return mtimes of active aircraft config and its stand CSV."""
+        csv_path = self.aircraft_path.parent / self.c.STAND_CSV
+        return (
+            self.aircraft_path.stat().st_mtime if self.aircraft_path.exists() else 0.0,
+            csv_path.stat().st_mtime if csv_path.exists() else 0.0,
+        )
+
+    def _refresh_sha_banner(self):
+        """Refresh SHA match/mismatch HTML indicator in the right panel."""
+        self.sha_html.content = _sha_status_html(self.c, self.gains, self.gains_path)
+
+    def _check_config_reload(self):
+        """Reload aircraft config if edited on disk and update SHA warning live."""
+        try:
+            mtimes = self._read_config_mtimes()
+            if mtimes != self._config_mtimes:
+                self._config_mtimes = mtimes
+                self.c = config.load(self.aircraft_path)
+                self._refresh_sha_banner()
+        except Exception:
+            pass
+
+    def _on_controller_button(self, event):
+        """Handle Make / Load controller button clicks in the right panel."""
+        if self._optimizing or self._dialog_open:
+            return
+        action = event.target.value
+        gains_dir = config.ROOT / "gains"
+        gains_dir.mkdir(parents=True, exist_ok=True)
+        self._dialog_open = True
+        try:
+            mode = "save" if action == "Make" else "open"
+            chosen = _ask_gains_path(mode, gains_dir, self.gains_path.name)
+        finally:
+            self._dialog_open = False
+
+        if chosen is None:
+            return
+
+        if action == "Load":
+            try:
+                loaded = load_gains(chosen, self.c)
+                if "anchors" not in loaded:
+                    raise ValueError("Selected JSON has no 'anchors' key")
+            except Exception as exc:
+                self._opt_progress = ("error", 0.0, f"Load failed: {exc}")
+                self._opt_dirty = True
+                return
+            self._pending_apply = (None, chosen, loaded, f"Loaded {chosen.name}")
+            return
+
+        # Make controller: optimize gains in background and generate optimizer plots
+        self._optimizing = True
+        self._opt_progress = ("hard", 0.0, f"Starting optimization -> {chosen.name}")
+        self._opt_dirty = True
+        threading.Thread(target=self._run_make_controller, args=(chosen,), daemon=True).start()
+
+    def _run_make_controller(self, chosen_path):
+        """Background worker for Make controller: optimize, save JSON, generate plots."""
+        def on_prog(stage, frac):
+            self._opt_progress = (stage, frac, f"{stage} ({100.0 * frac:.0f}%)")
+            self._opt_dirty = True
+
+        try:
+            c_opt = config.load(self.aircraft_path)
+            gains, results, outer_res, yaw_reports, lin = controller_optimize.optimize(
+                c_opt, verbose=True, progress=on_prog,
+            )
+            chosen_path.write_text(json.dumps(gains, indent=2), encoding="utf-8")
+            folder = config.ROOT / "results" / datetime.now().strftime("%Y%m%d_%H%M%S") / "optimizer"
+            controller_optimize.write_report(
+                c_opt, folder, results, outer_res, yaw_reports, gains, lin, progress=on_prog,
+            )
+            rel_folder = folder.relative_to(config.ROOT)
+            self._pending_apply = (c_opt, chosen_path, gains, f"Saved {chosen_path.name} & plots -> {rel_folder}")
+        except Exception as exc:
+            self._opt_progress = ("error", 0.0, f"Optimize failed: {exc}")
+            self._opt_dirty = True
+        finally:
+            self._optimizing = False
 
     def reset_tuning(self):
         """Reset all tuning/limit parameters to default aircraft values (without resetting vehicle)."""
@@ -735,6 +912,22 @@ class App:
         rate = fps = 0.0
         while True:
             now = time.perf_counter()
+            if self._pending_apply is not None:
+                c_new, g_path, g_data, note = self._pending_apply
+                self._pending_apply = None
+                if c_new is not None:
+                    self.c = c_new
+                    self._config_mtimes = self._read_config_mtimes()
+                self.gains_path = g_path
+                self.gains = g_data
+                self._on_alpha_change()
+                self._refresh_sha_banner()
+                self._opt_progress = ("done", 1.0, note)
+                self._opt_dirty = True
+            if self._opt_dirty:
+                self._opt_dirty = False
+                self.opt_progress_html.content = _opt_progress_html(*self._opt_progress)
+
             stick, events = self.inputs.read()
             for e in events:
                 if e == "arm":
@@ -765,6 +958,7 @@ class App:
                 rate, fps = steps / (now - stat_time), frames / (now - stat_time)
                 steps = frames = 0
                 stat_time = now
+                self._check_config_reload()
 
             wake = min(next_time, next_frame)
             time.sleep(max(0.0, min(0.002, wake - time.perf_counter())))
@@ -776,10 +970,11 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     a = ap.parse_args()
     c = config.load(a.aircraft)
-    gains = load_gains(config.ROOT / "gains" / f"{c.NAME}.json", c)
+    gains_path = config.ROOT / "gains" / f"{c.NAME}.json"
+    gains = load_gains(gains_path, c)
     print(f"Open http://localhost:{a.port}   (Ctrl+C to stop)")
     try:
-        App(c, gains, a.port).run()
+        App(c, gains, a.port, aircraft_path=a.aircraft, gains_path=gains_path).run()
     except KeyboardInterrupt:
         pass
 

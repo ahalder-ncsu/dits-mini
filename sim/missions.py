@@ -180,15 +180,18 @@ MISSIONS = {
         segments=[_seg(0, HOVER)],
     ),
     "M14": dict(
-        name="10 ft Climb, 100 ft Forward & Back, Vertical Descent",
+        name="10 ft Climb, 1 mile Forward & Back, Vertical Descent",
         kind="mission_completion",
-        ticks=7000,
+        ticks=23000,
         settle_ticks=100,
         ground_start=True,
         altitude_m=3.048,
-        distance_m=30.48,
+        distance_m=1609.344,
         climb_rate_mps=0.5,
         descent_rate_mps=0.75,
+        climb_end_tick=800,
+        outbound_end_tick=11000,
+        return_end_tick=22000,
         segments=[_seg(0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])],
     ),
     "M15": dict(
@@ -215,14 +218,15 @@ def command(c, m, k):
         t = k * c.DT
         alt = m["altitude_m"]
         dist = m["distance_m"]
-        if k < 800:
+        t_climb, t_out, t_ret = m["climb_end_tick"], m["outbound_end_tick"], m["return_end_tick"]
+        if k < t_climb:
             z = max(-alt, -m["climb_rate_mps"] * t)
             return np.array([0.0, 0.0, z, 0.0, 0.0, 0.0]), True
-        if k < 3000:
+        if k < t_out:
             return np.array([dist, 0.0, -alt, 0.0, 0.0, 0.0]), True
-        if k < 6000:
+        if k < t_ret:
             return np.array([0.0, 0.0, -alt, 0.0, 0.0, 0.0]), True
-        z = min(0.0, -alt + m["descent_rate_mps"] * (t - 6000 * c.DT))
+        z = min(0.0, -alt + m["descent_rate_mps"] * (t - t_ret * c.DT))
         return np.array([0.0, 0.0, z, 0.0, 0.0, 0.0]), True
 
     _, cmd, armed = [s for s in m["segments"] if s[0] <= k][-1]
@@ -262,11 +266,20 @@ def _noisy_state(x, rng, level):
     return out
 
 
-def run(c, gains, name, intensity_pct=None, steady=None):
+def run(c, gains, name, intensity_pct=None, steady=None, per_hub_wind=True,
+        rotor_model=None, dynamic_inflow=None, wake_interaction=None, wake_cg_drag=None):
     """Simulate mission `name` end-to-end and return logged arrays."""
     m = MISSIONS[name]
     c_run = copy.copy(c)
     c_run.ESC_SCALE = np.array(c.ESC_SCALE, dtype=float).copy()
+    if rotor_model is not None:
+        c_run.ROTOR_MODEL = rotor_model
+    if dynamic_inflow is not None:
+        c_run.DYNAMIC_INFLOW = bool(dynamic_inflow)
+    if wake_interaction is not None:
+        c_run.WAKE_INTERACTION = bool(wake_interaction)
+    if wake_cg_drag is not None:
+        c_run.WAKE_CG_DRAG = bool(wake_cg_drag)
 
     ground = bool(m.get("ground_start"))
     x0 = np.zeros(12) if ground else np.array([0.0, 0.0, -10.0] + [0.0] * 9)
@@ -296,7 +309,7 @@ def run(c, gains, name, intensity_pct=None, steady=None):
             x_obs = _noisy_state(s.x, rng, m["noise_levels"][stage])
 
         throttle = ctrl.step(x_obs, s.v_batt, cmd, armed)
-        hub_offsets = (plant.rotation_matrix(*s.x[3:6]) @ c_run.HUB_POS.T).T
+        hub_offsets = (plant.rotation_matrix(*s.x[3:6]) @ c_run.HUB_POS.T).T if per_hub_wind else None
         air = wind.step(-s.x[2], s.x[6:9], c_run.DT, hub_offsets_ned=hub_offsets)
         s, info = plant.step(c_run, s, throttle, armed, air)
 
@@ -364,7 +377,8 @@ def state_errors(name, log):
         rate_e = float(np.degrees(np.abs(x[:, 9:12].mean(axis=0))).max())
         return pos_e, vel_e, att_e, rate_e
     if m["kind"] == "mission_completion":
-        return _tail_errors(x, cmd, slice(5900, 6000))
+        t_ret = m["return_end_tick"]
+        return _tail_errors(x, cmd, slice(t_ret - m["settle_ticks"], t_ret))
     if m["kind"] == "autoland_endurance":
         al_idx = np.flatnonzero(log["autoland"])
         end = int(al_idx[0]) if len(al_idx) and al_idx[0] >= 100 else len(x)
@@ -435,7 +449,8 @@ def metrics(c, name, log):
         out["rms_pos_m"] = float(np.sqrt(np.mean((x[tail, :3] - cmd[tail, :3]) ** 2)))
 
     elif m["kind"] == "mission_completion":
-        td = np.flatnonzero((t > 60.0) & (x[:, 2] >= -0.05))
+        t_desc = m["return_end_tick"] * c.DT
+        td = np.flatnonzero((t > t_desc) & (x[:, 2] >= -0.05))
         out["energy_wh"] = float(np.sum(log["v_batt"] * log["i_batt"]) * c.DT / 3600.0)
         out["touchdown_vz_mps"] = float(abs(x[td[0], 8])) if len(td) else float(abs(x[-1, 8]))
 
@@ -444,6 +459,29 @@ def metrics(c, name, log):
         out["recovery_time_s"] = float(t[300 + outside[-1] + 1] - t[300]) if len(outside) and 300 + outside[-1] + 1 < len(t) else 0.0
 
     return out
+
+
+def error_tolerances(name):
+    """Return active pass/fail tolerance strings (pos, vel, att, rate) for mission `name`."""
+    m = MISSIONS[name]
+    tol = BENCH_TOLERANCES
+    kind = m["kind"]
+    pos_s = f"{tol['pos_m']:g} m"
+    vel_s = f"{tol['vel_mps']:g} m/s"
+    att_s = f"{tol['att_deg']:g} deg"
+    rate_s = f"{tol['rate_dps']:g} deg/s"
+
+    if kind in ("step", "disarm_rearm", "mission_completion", "saturation"):
+        return pos_s, vel_s, att_s, rate_s
+    if kind == "rotor_outage":
+        return "N/A", vel_s, "N/A", rate_s
+    if kind == "noise_perturbation":
+        return "N/A", vel_s, att_s, "N/A"
+    if kind == "wind_hover":
+        wind_speed = float(np.linalg.norm(m.get("wind_steady", [0.0, 0.0, 0.0])))
+        vel_lim = 0.10 * wind_speed if wind_speed > 0 else tol["vel_mps"]
+        return "N/A", f"{vel_lim:.3f} m/s", att_s, "N/A"
+    return "N/A", "N/A", "N/A", "N/A"
 
 
 def check(c, name, log):
@@ -500,7 +538,9 @@ def check(c, name, log):
         out["settled_rate"] = r <= tol["rate_dps"]
 
     elif m["kind"] == "wind_hover":
-        out["mean_vel"] = bool(np.abs(x[:, 6:9].mean(axis=0)).max() <= tol["vel_mps"])
+        wind_speed = float(np.linalg.norm(m.get("wind_steady", c.WIND_STEADY_NED)))
+        vel_lim = 0.10 * wind_speed if wind_speed > 0 else tol["vel_mps"]
+        out["mean_vel"] = bool(np.abs(x[:, 6:9].mean(axis=0)).max() <= vel_lim)
         att_mean = max(
             float(np.degrees(np.abs(x[:, 3:5].mean(axis=0))).max()),
             float(np.abs(_wrapped_yaw_err_deg(x[:, 5], cmd[:, 5]).mean())),
@@ -508,9 +548,10 @@ def check(c, name, log):
         out["mean_att"] = bool(att_mean <= tol["att_deg"])
 
     elif m["kind"] == "mission_completion":
-        out["reached_climb"] = bool((-x[:800, 2]).max() >= m["altitude_m"] - tol["pos_m"])
-        out["reached_distance"] = bool(x[800:3000, 0].max() >= m["distance_m"] - tol["pos_m"])
-        p, v, a, r = _tail_errors(x, cmd, slice(5900, 6000))
+        t_climb, t_out, t_ret = m["climb_end_tick"], m["outbound_end_tick"], m["return_end_tick"]
+        out["reached_climb"] = bool((-x[:t_climb, 2]).max() >= m["altitude_m"] - tol["pos_m"])
+        out["reached_distance"] = bool(x[t_climb:t_out, 0].max() >= m["distance_m"] - tol["pos_m"])
+        p, v, a, r = _tail_errors(x, cmd, slice(t_ret - m["settle_ticks"], t_ret))
         out["hover_settled"] = bool(p <= tol["pos_m"] and v <= tol["vel_mps"] and a <= tol["att_deg"] and r <= tol["rate_dps"])
         out["landed_at_origin"] = bool(abs(x[-1, 2]) < 0.05 and np.linalg.norm(x[-1, :2]) <= tol["pos_m"])
 
