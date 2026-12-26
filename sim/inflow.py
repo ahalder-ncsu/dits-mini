@@ -106,7 +106,7 @@ def bet_coeffs(c, mu, lam0, lams, lamc):
     ct_raw = np.maximum(0.0, sa * (theta_eff * (1.0 / 3.0 + 0.5 * mu ** 2) - 0.5 * lam0_pos - 0.25 * mu * lams))
     ct_max = 0.5 * c.SIGMA * 1.4 * (1.0 / 3.0 + 0.5 * mu ** 2)
     ct = np.minimum(ct_raw, ct_max)
-    stall = np.where(ct_raw > 1e-12, ct / ct_raw, 1.0)
+    stall = np.where(ct_raw > 1e-12, ct / np.maximum(ct_raw, 1e-12), 1.0)
 
     cl_pp = stall * sa * (theta_eff * mu / 3.0 - 0.25 * mu * lam0_pos - 0.125 * lams)
     cm_pp = stall * sa * (-0.125 * lamc)
@@ -321,21 +321,56 @@ def offdisk_velocity(c, lam, body_vel_air, rates, omega, query_pts_body, wf=None
     # Smooth handoff: potential dome upstream/off-disk + skewed wake core downstream
     lam_wake = rim_gate * np.maximum(0.0, accel - g_disk * q0) * lam_core * decay
     lam_off = lam_pot + (1.0 - rim_gate) * lam_skew_plane * (z_dn >= -0.25) + lam_wake
-    vz = np.where(active[:, None], wf["v_tip"][:, None] * lam_off, 0.0)
+    v_tip = wf["v_tip"][:, None]
+    vz = np.where(active[:, None], v_tip * lam_off, 0.0)
 
-    vel = np.zeros((c.N, K, 3))
-    vel[:, :, 2] = vz
+    # Smooth horizontal radial inflow (potential sink + wake streamtube contraction)
+    lam_r_pot = -0.5 * lam[:, 0:1] * r_perp / (r2 + z_dn ** 2 + 1.0) ** 1.5
+    d_accel = np.where(z_dn > 0.0, (z_dn ** 2 + 1.0) ** (-1.5), 0.0)
+    lam_r_wake = -0.5 * rw * rim_gate * d_accel * lam_core * decay
+    lam_x_aft = lam_r_pot * cos_p + lam_r_wake * (xw / rw_safe)
+    lam_y_adv = lam_r_pot * sin_p + lam_r_wake * (y_adv / rw_safe)
+    vx = np.where(active[:, None], -v_tip * (lam_x_aft * ex_x + lam_y_adv * (spin * er_x)), 0.0)
+    vy = np.where(active[:, None], -v_tip * (lam_x_aft * ex_y + lam_y_adv * (spin * er_y)), 0.0)
+
+    vel = np.stack([vx, vy, vz], axis=-1)
     return vel if return_per_rotor else vel.sum(axis=0)
 
 
-def rotor_interference(c, lam, body_vel_air, rates, omega, wf=None):
-    """Return (lam_int (N, 3), v_wake_cg (3,)) via 4-point 0.75R sampling & CG evaluation."""
-    wf = wind_frame(c, body_vel_air, rates, omega) if wf is None else wf
+def _fuselage_plate_points(c):
+    """Return 27 Body-FRD sample points (3x3 per Y-Z, X-Z, X-Y fuselage plate centered at CG)."""
+    lx = 0.5 * float(c.FUSELAGE_LENGTH)
+    wy = 0.5 * float(c.FUSELAGE_WIDTH)
+    hz = 0.5 * float(c.FUSELAGE_HEIGHT)
+    g = np.array([-2.0 / 3.0, 0.0, 2.0 / 3.0])
+    u, v = np.meshgrid(g, g, indexing="ij")
+    u, v = u.ravel(), v.ravel()
+    yz = np.column_stack([np.zeros(9), wy * u, hz * v])
+    xz = np.column_stack([lx * u, np.zeros(9), hz * v])
+    xy = np.column_stack([lx * u, wy * v, np.zeros(9)])
+    return np.vstack([yz, xz, xy])
+
+
+def fuselage_wake_velocity(c, lam, body_vel_air, rates, omega, wf=None):
+    """Return plate-averaged Body-FRD wake velocity [vx_YZ, vy_XZ, vz_XY] at CG plates."""
+    pts = _fuselage_plate_points(c)
+    vel = offdisk_velocity(c, lam, body_vel_air, rates, omega, pts, wf=wf, return_per_rotor=False)
+    return np.array([vel[0:9, 0].mean(), vel[9:18, 1].mean(), vel[18:27, 2].mean()])
+
+
+def compute_interference(c, lam, body_vel_air, rates, omega, wf=None):
+    """Return (lam_int (N,3), v_int_xy (N,2), v_wake_fuse (3,)) honoring WAKE_* flags."""
     N = c.N
     lam_int = np.zeros((N, 3))
+    v_int_xy = np.zeros((N, 2))
+    v_wake_fuse = np.zeros(3)
+    want_rotor = getattr(c, "WAKE_INTERACTION", True) and N > 1
+    want_fuse = getattr(c, "WAKE_CG_DRAG", True)
+    if not (want_rotor or want_fuse):
+        return lam_int, v_int_xy, v_wake_fuse
 
-    if getattr(c, "WAKE_INTERACTION", True) and N > 1:
-        # 4 sample points at 0.75R in each rotor j's own wind-aligned spin frame
+    wf = wind_frame(c, body_vel_air, rates, omega) if wf is None else wf
+    if want_rotor:
         r_s = 0.75 * c.R
         spin = wf["spin"][:, None]
         pts = np.zeros((N, 4, 3))
@@ -347,22 +382,34 @@ def rotor_interference(c, lam, body_vel_air, rates, omega, wf=None):
         )
         pts[:, :, 2] = c.HUB_POS[:, 2:3]
 
-        # Evaluate all N rotors at all N*4 points, masking self-induction i == j
         vel_all = offdisk_velocity(
             c, lam, body_vel_air, rates, omega, pts.reshape(-1, 3), wf=wf, return_per_rotor=True
         ).reshape(N, N, 4, 3)
         mask = (~np.eye(N, dtype=bool))[:, :, None]
-        vz_other = (vel_all[:, :, :, 2] * mask).sum(axis=0)  # (N, 4)
+        vel_other = (vel_all * mask[..., None]).sum(axis=0)  # (N, 4, 3)
+        vz_other = vel_other[:, :, 2]
+        v_int_xy = vel_other[:, :, :2].mean(axis=1)
 
         lam_pts = vz_other / wf["tip_safe"][:, None]
         lam_int[:, 0] = lam_pts.mean(axis=1)
         lam_int[:, 1] = (lam_pts @ _SAMPLE_SIN) / (2.0 * 0.75)
         lam_int[:, 2] = (lam_pts @ _SAMPLE_COS) / (2.0 * 0.75)
 
-    v_wake_cg = np.zeros(3)
-    if getattr(c, "WAKE_CG_DRAG", True):
-        v_wake_cg = offdisk_velocity(
-            c, lam, body_vel_air, rates, omega, np.zeros((1, 3)), wf=wf, return_per_rotor=False
-        )[0]
+    if want_fuse:
+        v_wake_fuse = fuselage_wake_velocity(c, lam, body_vel_air, rates, omega, wf=wf)
 
-    return lam_int, v_wake_cg
+    return lam_int, v_int_xy, v_wake_fuse
+
+
+def effective_body_vel(body_vel_air, v_int_xy):
+    """Apply per-rotor horizontal wake interference v_int_xy (N,2) to body_vel_air."""
+    arr = np.asarray(body_vel_air, dtype=float)
+    out = np.broadcast_to(arr, (len(v_int_xy), 3)).copy() if arr.ndim == 1 else arr.copy()
+    out[:, :2] -= v_int_xy
+    return out
+
+
+def rotor_interference(c, lam, body_vel_air, rates, omega, wf=None):
+    """Return (lam_int (N, 3), v_wake_fuse (3,)) via 4-point 0.75R & fuselage-plate sampling."""
+    lam_int, _, v_wake_fuse = compute_interference(c, lam, body_vel_air, rates, omega, wf=wf)
+    return lam_int, v_wake_fuse

@@ -28,16 +28,17 @@ def _hover_cmd(x=0.0, y=0.0, z=-10.0, yaw=0.0):
 
 MISSIONS = {
     "M1": dict(
-        name="Heave Up 1m -> Down 2m -> Baseline",
+        name="Heave Up 10m -> Down 20m -> Baseline",
         kind="step",
-        ticks=3000,
+        init_z=-20.0,
+        ticks=4800,
         settle_ticks=50,
-        excursion=("z", -10.8, -9.2),
+        excursion=("z", -28.0, -12.0),
         segments=[
-            _seg(0, _hover_cmd(z=-10.0)),
-            _seg(100, _hover_cmd(z=-11.0)),
-            _seg(700, _hover_cmd(z=-9.0)),
+            _seg(0, _hover_cmd(z=-20.0)),
+            _seg(100, _hover_cmd(z=-30.0)),
             _seg(1400, _hover_cmd(z=-10.0)),
+            _seg(3200, _hover_cmd(z=-20.0)),
         ],
     ),
     "M2": dict(
@@ -55,83 +56,85 @@ MISSIONS = {
         ],
     ),
     "M3": dict(
-        name="Coupled Heave Up + Yaw Left -> Heave Down + Yaw Right -> Baseline",
+        name="Coupled Heave Up 10m + Yaw Left -> Heave Down 10m + Yaw Right -> Baseline",
         kind="step",
-        ticks=3000,
+        init_z=-20.0,
+        ticks=5400,
         settle_ticks=50,
         excursion=("yaw_deg", -75.0, 75.0),
         segments=[
-            _seg(0, _hover_cmd(z=-10.0, yaw=0.0)),
-            _seg(100, _hover_cmd(z=-11.0, yaw=-np.pi / 2)),
-            _seg(800, _hover_cmd(z=-10.0, yaw=0.0)),
-            _seg(1200, _hover_cmd(z=-9.0, yaw=np.pi / 2)),
-            _seg(2000, _hover_cmd(z=-10.0, yaw=0.0)),
+            _seg(0, _hover_cmd(z=-20.0, yaw=0.0)),
+            _seg(100, _hover_cmd(z=-30.0, yaw=-np.pi / 2)),
+            _seg(1400, _hover_cmd(z=-20.0, yaw=0.0)),
+            _seg(2600, _hover_cmd(z=-10.0, yaw=np.pi / 2)),
+            _seg(4000, _hover_cmd(z=-20.0, yaw=0.0)),
         ],
     ),
     "M4": dict(
-        name="Coupled Heave Up + Yaw Right -> Heave Down + Yaw Left -> Baseline",
+        name="Coupled Heave Up 10m + Yaw Right -> Heave Down 10m + Yaw Left -> Baseline",
         kind="step",
-        ticks=3000,
+        init_z=-20.0,
+        ticks=5400,
         settle_ticks=50,
         excursion=("yaw_deg", -75.0, 75.0),
         segments=[
-            _seg(0, _hover_cmd(z=-10.0, yaw=0.0)),
-            _seg(100, _hover_cmd(z=-11.0, yaw=np.pi / 2)),
-            _seg(800, _hover_cmd(z=-10.0, yaw=0.0)),
-            _seg(1200, _hover_cmd(z=-9.0, yaw=-np.pi / 2)),
-            _seg(2000, _hover_cmd(z=-10.0, yaw=0.0)),
+            _seg(0, _hover_cmd(z=-20.0, yaw=0.0)),
+            _seg(100, _hover_cmd(z=-30.0, yaw=np.pi / 2)),
+            _seg(1400, _hover_cmd(z=-20.0, yaw=0.0)),
+            _seg(2600, _hover_cmd(z=-10.0, yaw=-np.pi / 2)),
+            _seg(4000, _hover_cmd(z=-20.0, yaw=0.0)),
         ],
     ),
     "M5": dict(
-        name="Forward 50m -> Back 50m -> Baseline",
+        name="Forward 500m -> Back 500m -> Baseline",
         kind="step",
-        ticks=7100,
+        ticks=17000,
         settle_ticks=50,
-        excursion=("x", 45.0, -45.0),
+        excursion=("x", 450.0, -450.0),
         segments=[
             _seg(0, _hover_cmd(x=0.0)),
-            _seg(100, _hover_cmd(x=50.0)),
-            _seg(2100, _hover_cmd(x=-50.0)),
-            _seg(4600, _hover_cmd(x=0.0)),
+            _seg(100, _hover_cmd(x=500.0)),
+            _seg(4300, _hover_cmd(x=-500.0)),
+            _seg(12000, _hover_cmd(x=0.0)),
         ],
     ),
     "M6": dict(
-        name="Side Right 50m -> Left 50m -> Baseline",
+        name="Side Right 500m -> Left 500m -> Baseline",
         kind="step",
-        ticks=7100,
+        ticks=17000,
         settle_ticks=50,
-        excursion=("y", -45.0, 45.0),
+        excursion=("y", -450.0, 450.0),
         segments=[
             _seg(0, _hover_cmd(y=0.0)),
-            _seg(100, _hover_cmd(y=50.0)),
-            _seg(2100, _hover_cmd(y=-50.0)),
-            _seg(4600, _hover_cmd(y=0.0)),
+            _seg(100, _hover_cmd(y=500.0)),
+            _seg(4300, _hover_cmd(y=-500.0)),
+            _seg(12000, _hover_cmd(y=0.0)),
         ],
     ),
     "M7": dict(
-        name="Diagonal Fwd+Left 50m -> Back+Right 50m -> Baseline",
+        name="Diagonal Fwd+Left 500m -> Back+Right 500m -> Baseline",
         kind="step",
-        ticks=7100,
+        ticks=17000,
         settle_ticks=50,
-        excursion=("x", -30.0, 30.0),
+        excursion=("x", -300.0, 300.0),
         segments=[
             _seg(0, _hover_cmd(x=0.0, y=0.0)),
-            _seg(100, _hover_cmd(x=35.4, y=-35.4)),
-            _seg(2100, _hover_cmd(x=-35.4, y=35.4)),
-            _seg(4600, _hover_cmd(x=0.0, y=0.0)),
+            _seg(100, _hover_cmd(x=353.6, y=-353.6)),
+            _seg(4300, _hover_cmd(x=-353.6, y=353.6)),
+            _seg(12000, _hover_cmd(x=0.0, y=0.0)),
         ],
     ),
     "M8": dict(
-        name="Diagonal Fwd+Right 50m -> Back+Left 50m -> Baseline",
+        name="Diagonal Fwd+Right 500m -> Back+Left 500m -> Baseline",
         kind="step",
-        ticks=7100,
+        ticks=17000,
         settle_ticks=50,
-        excursion=("x", -30.0, 30.0),
+        excursion=("x", -300.0, 300.0),
         segments=[
             _seg(0, _hover_cmd(x=0.0, y=0.0)),
-            _seg(100, _hover_cmd(x=35.4, y=35.4)),
-            _seg(2100, _hover_cmd(x=-35.4, y=-35.4)),
-            _seg(4600, _hover_cmd(x=0.0, y=0.0)),
+            _seg(100, _hover_cmd(x=353.6, y=353.6)),
+            _seg(4300, _hover_cmd(x=-353.6, y=-353.6)),
+            _seg(12000, _hover_cmd(x=0.0, y=0.0)),
         ],
     ),
     "M9": dict(
@@ -151,11 +154,12 @@ MISSIONS = {
         segments=[_seg(0, HOVER)],
     ),
     "M11": dict(
-        name="White-Noise Sensor Perturbations (5% -> 10% -> 15%, 10s each)",
+        name="White-Noise Sensor Perturbations (5% -> 10% -> 15%, 20s each)",
         kind="noise_perturbation",
-        ticks=3000,
+        ticks=6000,
         settle_ticks=100,
         noise_seed=35211,
+        noise_stage_ticks=2000,
         noise_levels=(0.05, 0.10, 0.15),
         segments=[_seg(0, HOVER)],
     ),
@@ -244,10 +248,12 @@ class Log(dict):
 
     def add(self, **values):
         for k, v in values.items():
-            self.setdefault(k, []).append(np.copy(v))
+            self.setdefault(k, []).append(v.copy() if isinstance(v, np.ndarray) else v)
 
     def finish(self):
-        return {k: np.array(v) for k, v in self.items()}
+        out = {k: np.array(v) for k, v in self.items()}
+        self.clear()
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +272,26 @@ def _noisy_state(x, rng, level):
     return out
 
 
+def observe_state(m, x, k, rng):
+    """Apply mission sensor perturbation if active at tick k."""
+    if m.get("kind") != "noise_perturbation":
+        return x
+    stage_ticks = m.get("noise_stage_ticks", 2000)
+    levels = m["noise_levels"]
+    stage = min(len(levels) - 1, k // stage_ticks)
+    return _noisy_state(x, rng, levels[stage])
+
+
+def log_step(log, t, s, cmd, armed, ctrl, throttle_cmd, info):
+    """Append one simulation tick to a mission Log (shared by missions.run and simulate)."""
+    log.add(
+        t=t, x=s.x, cmd=cmd, armed=armed,
+        autoland=ctrl.autoland, cutoff=s.cutoff,
+        throttle_cmd=throttle_cmd, tilt_cmd=ctrl.roll_pitch_cmd,
+        **{n: info[n] for n in ("throttle", "rpm", "i_batt", "v_batt", "soc", "p_shaft", "p_elec", "wind")},
+    )
+
+
 def run(c, gains, name, intensity_pct=None, steady=None, per_hub_wind=True,
         rotor_model=None, dynamic_inflow=None, wake_interaction=None, wake_cg_drag=None):
     """Simulate mission `name` end-to-end and return logged arrays."""
@@ -282,7 +308,8 @@ def run(c, gains, name, intensity_pct=None, steady=None, per_hub_wind=True,
         c_run.WAKE_CG_DRAG = bool(wake_cg_drag)
 
     ground = bool(m.get("ground_start"))
-    x0 = np.zeros(12) if ground else np.array([0.0, 0.0, -10.0] + [0.0] * 9)
+    init_z = float(m.get("init_z", -10.0))
+    x0 = np.zeros(12) if ground else np.array([0.0, 0.0, init_z] + [0.0] * 9)
     omega0 = np.zeros(c.N) if ground else hover_omega(c_run)
     s = plant.initial_state(c_run, x=x0, omega=omega0, dod=c_run.DOD_FULL)
 
@@ -303,22 +330,13 @@ def run(c, gains, name, intensity_pct=None, steady=None, per_hub_wind=True,
         cmd, armed = command(c_run, m, k)
         armed = armed and not s.cutoff
 
-        x_obs = s.x
-        if m["kind"] == "noise_perturbation":
-            stage = min(2, k // 1000)
-            x_obs = _noisy_state(s.x, rng, m["noise_levels"][stage])
-
+        x_obs = observe_state(m, s.x, k, rng)
         throttle = ctrl.step(x_obs, s.v_batt, cmd, armed)
         hub_offsets = (plant.rotation_matrix(*s.x[3:6]) @ c_run.HUB_POS.T).T if per_hub_wind else None
         air = wind.step(-s.x[2], s.x[6:9], c_run.DT, hub_offsets_ned=hub_offsets)
         s, info = plant.step(c_run, s, throttle, armed, air)
 
-        log.add(
-            t=(k + 1) * c_run.DT, x=s.x, cmd=cmd, armed=armed,
-            autoland=ctrl.autoland, cutoff=s.cutoff,
-            throttle_cmd=throttle, tilt_cmd=ctrl.roll_pitch_cmd,
-            **{n: info[n] for n in ("throttle", "rpm", "i_batt", "v_batt", "soc", "p_shaft", "p_elec", "wind")},
-        )
+        log_step(log, (k + 1) * c_run.DT, s, cmd, armed, ctrl, throttle, info)
 
         # In M9 endurance run, keep spinning 1 s after cutoff triggers to verify zero thrust/current
         if m["kind"] == "autoland_endurance" and s.cutoff:
@@ -429,8 +447,9 @@ def metrics(c, name, log):
         out["max_rate_dps"] = float(np.degrees(np.abs(x[:, 9:12])).max())
 
     elif m["kind"] == "noise_perturbation":
+        stage_ticks = m.get("noise_stage_ticks", 2000)
         for i, pct in enumerate(m["noise_levels"]):
-            sl = slice(i * 1000, (i + 1) * 1000)
+            sl = slice(i * stage_ticks, (i + 1) * stage_ticks)
             tag = int(round(pct * 100))
             out[f"rms_pos_{tag}pct_m"] = float(np.sqrt(np.mean((x[sl, :3] - cmd[sl, :3]) ** 2)))
 

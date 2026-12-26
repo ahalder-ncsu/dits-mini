@@ -274,22 +274,16 @@ def step(c, s, throttle, armed=True, wind=(0.0, 0.0, 0.0)):
         hub_moments = np.column_stack([np.zeros(c.N), np.zeros(c.N), c.ROTOR_DIR * q_aero])
         force_body = None
     else:
-        if getattr(c, "WAKE_INTERACTION", True) or getattr(c, "WAKE_CG_DRAG", True):
-            lam_int, v_wake_cg = inflow.rotor_interference(c, lam_prev, body_vel, x[9:12], s.omega)
-            if not getattr(c, "WAKE_INTERACTION", True):
-                lam_int = np.zeros((c.N, 3))
-            if not getattr(c, "WAKE_CG_DRAG", True):
-                v_wake_cg = np.zeros(3)
-        else:
-            lam_int, v_wake_cg = np.zeros((c.N, 3)), np.zeros(3)
+        lam_int, v_int_xy, v_wake_cg = inflow.compute_interference(c, lam_prev, body_vel, x[9:12], s.omega)
+        body_rot = inflow.effective_body_vel(body_vel, v_int_xy)
 
         # 2. Rotor aerodynamics (3-state Pitt-Peters + analytical BET), motor/ESC, and battery sag
-        out_now = inflow.inflow_rhs(c, lam_prev, body_vel, x[9:12], s.omega, rho, lam_int=lam_int)
+        out_now = inflow.inflow_rhs(c, lam_prev, body_rot, x[9:12], s.omega, rho, lam_int=lam_int)
         q_now = out_now["q_aero"]
         omega, current, d_eff, i_motor = motor_step(c, throttle, s.v_batt, s.omega, q_now, powered, dt)
         dod, v_batt, cutoff = battery_step(c, current, s.dod, s.cutoff, dt)
-        lam_next = inflow.step_inflow(c, lam_prev, body_vel, x[9:12], omega, rho, dt, lam_int=lam_int)
-        out = inflow.inflow_rhs(c, lam_next, body_vel, x[9:12], omega, rho, lam_int=lam_int)
+        lam_next = inflow.step_inflow(c, lam_prev, body_rot, x[9:12], omega, rho, dt, lam_int=lam_int)
+        out = inflow.inflow_rhs(c, lam_next, body_rot, x[9:12], omega, rho, lam_int=lam_int)
 
         # 3. Full hub forces (T, H) & moments (Mx, My, Q_aero + spin-up) summed at CG
         spinning = omega >= 1.0

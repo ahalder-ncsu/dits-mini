@@ -10,11 +10,37 @@ Pipeline inside Controller.step():
 
 cmd = [x, y, z, vx, vy, yaw]  (NED [m, m/s, rad])
 """
+from types import SimpleNamespace
 import json
 import numpy as np
 
 KEYS = ("K_ROLL", "K_PITCH", "K_YAW", "K_ALT", "TAU_ACT", "KP_POS", "KD_POS",
         "PILOT_CLIMB_SPEED", "YAW_RATE_MAX")
+OPTIONAL_KEYS = ("XY_SPEED_MAX", "Z_SPEED_MAX")
+MODEL_KEYS = (
+    "MASS", "GRAVITY", "IXX", "IYY", "IZZ", "N", "HUB_X", "HUB_Y", "ROTOR_DIR",
+    "HOVER_A", "HOVER_B", "I_ROTOR", "TILT_MAX", "THROTTLE_FLOOR",
+    "OMEGA_TIP_LIMIT", "OMEGA_MAX", "ESC_I_MAX", "BATT_I_MAX", "MOTOR_I_MAX",
+    "KT", "KE", "RM", "ETA_ESC", "ROTOR_SPINUP_TORQUE", "YAW_ZERO_COMPENSATION",
+    "AUTOLAND_VZ", "DT",
+)
+
+
+def extract_model(c):
+    """Extract controller feedforward & allocation parameters into a JSON-safe dict."""
+    out = {}
+    for k in MODEL_KEYS:
+        v = getattr(c, k)
+        out[k] = np.asarray(v).tolist() if np.ndim(v) else (bool(v) if isinstance(v, (bool, np.bool_)) else (int(v) if isinstance(v, (int, np.integer)) else float(v)))
+    return out
+
+
+def _model_namespace(c, model_dict):
+    """Merge feedforward model dict over fallback namespace `c`, restoring array types."""
+    ns = SimpleNamespace(**vars(c))
+    for k, v in model_dict.items():
+        setattr(ns, k, np.array(v, dtype=float) if isinstance(v, list) else v)
+    return ns
 
 
 # ---------------------------------------------------------------------------
@@ -34,15 +60,20 @@ def gains_at(data, alpha):
     """Linearly interpolate between soft (0.0), nominal (0.5), and crisp (1.0) anchors."""
     anchors = data["anchors"]
     pts = sorted(float(k) for k in anchors)
-    return {
+    p0 = anchors[str(pts[0])]
+    active_keys = KEYS + tuple(k for k in OPTIONAL_KEYS if k in p0)
+    out = {
         key: (
             np.array([np.interp(alpha, pts, [np.atleast_1d(anchors[str(a)][key])[i] for a in pts])
-                      for i in range(np.atleast_1d(anchors[str(pts[0])][key]).size)])
-            if isinstance(anchors[str(pts[0])][key], list)
+                      for i in range(np.atleast_1d(p0[key]).size)])
+            if isinstance(p0[key], list)
             else float(np.interp(alpha, pts, [anchors[str(a)][key] for a in pts]))
         )
-        for key in KEYS
+        for key in active_keys
     }
+    if "model" in data:
+        out["_model"] = data["model"]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -50,8 +81,16 @@ def gains_at(data, alpha):
 # ---------------------------------------------------------------------------
 def position_loop(c, g, cmd, x):
     """PD horizontal control in NED rotated into body (roll_cmd, pitch_cmd), clamped to TILT_MAX."""
-    ax = g["KP_POS"] * (cmd[0] - x[0]) + g["KD_POS"] * (cmd[3] - x[6])
-    ay = g["KP_POS"] * (cmd[1] - x[1]) + g["KD_POS"] * (cmd[4] - x[7])
+    xy_max = g.get("XY_SPEED_MAX")
+    if xy_max is not None:
+        v_des = cmd[3:5] + (g["KP_POS"] / max(g["KD_POS"], 1e-6)) * (cmd[0:2] - x[0:2])
+        spd = float(np.hypot(v_des[0], v_des[1]))
+        if spd > xy_max:
+            v_des = v_des * (xy_max / spd)
+        ax, ay = g["KD_POS"] * (v_des - x[6:8])
+    else:
+        ax = g["KP_POS"] * (cmd[0] - x[0]) + g["KD_POS"] * (cmd[3] - x[6])
+        ay = g["KP_POS"] * (cmd[1] - x[1]) + g["KD_POS"] * (cmd[4] - x[7])
     cy, sy = np.cos(x[5]), np.sin(x[5])
     pitch = -(ax * cy + ay * sy) / c.GRAVITY
     roll = (-ax * sy + ay * cy) / c.GRAVITY
@@ -71,7 +110,12 @@ def lq_axis(K, error, rate, a_hat):
 
 def altitude_loop(g, z_cmd, x, a_hat):
     """Vertical acceleration command u_z from down position error and vertical speed."""
-    return lq_axis(g["K_ALT"], z_cmd - x[2], x[8], a_hat)
+    err = z_cmd - x[2]
+    z_max = g.get("Z_SPEED_MAX")
+    if z_max is not None:
+        limit = z_max * g["K_ALT"][1] / max(g["K_ALT"][0], 1e-6)
+        err = float(np.clip(err, -limit, limit))
+    return lq_axis(g["K_ALT"], err, x[8], a_hat)
 
 
 def attitude_loops(g, roll_cmd, pitch_cmd, yaw_cmd, x, a_hat):
@@ -154,7 +198,9 @@ class Controller:
     """Closed-loop flight computer maintaining motor-lag estimate a_hat, yaw filter, and autoland."""
 
     def __init__(self, c, gains):
-        self.c, self.g = c, gains
+        model_dict = gains.get("_model") or gains.get("model")
+        self.c = _model_namespace(c, model_dict) if model_dict else c
+        self.g = gains
         self.autoland_v = getattr(c, "V_AUTOLAND", 0.0)
         self.reset()
 
@@ -187,6 +233,9 @@ class Controller:
         self.roll_pitch_cmd = np.array([roll_cmd, pitch_cmd])
 
         u_z = altitude_loop(g, z_cmd, x, self.a_hat[0])
+        if "Z_SPEED_MAX" in g:
+            # Never cut collective thrust to free-fall so roll/pitch mixer keeps torque headroom
+            u_z = min(u_z, 0.65 * self.c.GRAVITY)
         u_p, u_q, u_r = attitude_loops(g, roll_cmd, pitch_cmd, cmd[5], x, self.a_hat)
 
         tilt = max(0.5, np.cos(x[3]) * np.cos(x[4]))

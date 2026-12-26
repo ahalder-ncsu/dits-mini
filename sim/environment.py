@@ -74,7 +74,7 @@ class Wind:
         self.s_lead = 0.0
         self.buf = deque()
 
-    def _advance_unit_gust(self, L_cg, V, dt):
+    def _advance_unit_gust(self, L_cg, V, dt, record=True):
         """Advance unit-variance (u, v, w) Dryden filters by ds = V * dt along the flow."""
         n = self.rng.standard_normal(5)
 
@@ -103,7 +103,8 @@ class Wind:
             gust[i] = np.sqrt(3) * x[0] + (1 - np.sqrt(3)) * x[1]
 
         self.s_lead += V * dt
-        self.buf.append((self.s_lead, gust[0], gust[1], gust[2]))
+        if record:
+            self.buf.append((self.s_lead, gust[0], gust[1], gust[2]))
         return np.array(gust)
 
     def _to_ned(self, gust_flow, d):
@@ -114,6 +115,12 @@ class Wind:
     def step(self, agl_m, vel_ned, dt, hub_offsets_ned=None):
         """Advance one tick and return NED air velocity: (3,) at CG or (N, 3) per rotor hub."""
         steady_cg = steady_wind(self.steady, agl_m, self.ref_height_m, self.shear_exp, self.agl_floor_m)
+        if self.intensity_pct <= 0.0:
+            if hub_offsets_ned is None:
+                return steady_cg
+            agl_hubs = float(agl_m) - np.asarray(hub_offsets_ned, dtype=float)[:, 2]
+            return steady_wind(self.steady, agl_hubs, self.ref_height_m, self.shear_exp, self.agl_floor_m)
+
         rel = np.asarray(vel_ned, dtype=float) - steady_cg
         rel_norm = float(np.linalg.norm(rel))
         V = max(rel_norm, 1.0)                              # 1 m/s floor so filter evolves in hover
@@ -124,7 +131,7 @@ class Wind:
 
         # Scalar CG-only mode (returns shape (3,))
         if hub_offsets_ned is None:
-            g_unit = self._advance_unit_gust(L_cg, V, dt)
+            g_unit = self._advance_unit_gust(L_cg, V, dt, record=False)
             return steady_cg + self._to_ned(sig_cg * g_unit, d)
 
         # Coherent per-hub spatial mode (returns shape (N, 3)): sample frozen field at each hub

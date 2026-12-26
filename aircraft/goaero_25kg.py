@@ -12,7 +12,7 @@ NAME = "goaero_25kg"  # Used to locate gains/<NAME>.json
 # ===========================================================================
 # 1. Mass, Inertia, and Rotor Layout (rigid-body 6-DOF & mixer geometry)
 # ===========================================================================
-MASS = 24.76                                  # Total takeoff mass [kg]
+MASS =  24.76                                  # Total takeoff mass [kg]
 IXX, IYY, IZZ = 2.7132, 4.6429, 6.6381        # Principal moments of inertia [kg*m^2]
 
 # Rotor order M1..M8 (hub coordinates relative to CG, and reaction torque sign about +z down)
@@ -45,9 +45,9 @@ STAND_PRESSURE_PA = 101325.0                  # Test-stand ambient pressure [Pa]
 # ===========================================================================
 # 4. Fuselage Dimensions & Flat-Plate Airframe Drag
 # ===========================================================================
-FUSELAGE_LENGTH = 2 * ROTOR_DIAMETER          # [m] 3D viewer box only
-FUSELAGE_WIDTH = ROTOR_DIAMETER / 2           # [m] 3D viewer box only
-FUSELAGE_HEIGHT = ROTOR_DIAMETER / 2          # [m] Used for 3D viewer box AND Ax/Ay drag areas
+FUSELAGE_LENGTH = 2 * ROTOR_DIAMETER          # [m] 3D viewer box & X-Z/X-Y wake drag plates
+FUSELAGE_WIDTH = ROTOR_DIAMETER / 2           # [m] 3D viewer box & Y-Z/X-Y wake drag plates
+FUSELAGE_HEIGHT = ROTOR_DIAMETER / 2          # [m] 3D viewer box, Ax/Ay drag areas & Y-Z/X-Z plates
 HUB_Z = -FUSELAGE_HEIGHT / 2                  # [m] Hub z offset relative to CG (FRD +z down; negative = above CG)
 CD_X, CD_Y, CD_Z = 1.0, 1.0, 1.0              # Flat-plate drag coefficients along body x, y, z
 

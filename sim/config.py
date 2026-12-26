@@ -128,7 +128,6 @@ def _derive_airframe_and_hover(c):
 # ---------------------------------------------------------------------------
 _HASH_IGNORE = frozenset({
     "NAME", "STAND_CSV",
-    "FUSELAGE_LENGTH", "FUSELAGE_WIDTH",
     "ALPHA", "PILOT_SPEED",
     "WIND_STEADY_NED", "WIND_REF_HEIGHT_M", "WIND_SHEAR_EXP", "AGL_FLOOR_M",
     "TURBULENCE_PCT", "WIND_SEED",

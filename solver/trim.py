@@ -39,16 +39,10 @@ def _solve_aero_equilibrium(c, vel, psi_dot, wind):
         lam = z[6:].reshape(c.N, 3)
 
         body = plant.rotation_matrix(*x[3:6]).T @ (vel - wind)
-        if getattr(c, "WAKE_INTERACTION", True) or getattr(c, "WAKE_CG_DRAG", True):
-            lam_int, v_wake_cg = inflow.rotor_interference(c, lam, body, rates, omega)
-            if not getattr(c, "WAKE_INTERACTION", True):
-                lam_int = np.zeros((c.N, 3))
-            if not getattr(c, "WAKE_CG_DRAG", True):
-                v_wake_cg = np.zeros(3)
-        else:
-            lam_int, v_wake_cg = np.zeros((c.N, 3)), np.zeros(3)
+        lam_int, v_int_xy, v_wake_cg = inflow.compute_interference(c, lam, body, rates, omega)
+        body_rot = inflow.effective_body_vel(body, v_int_xy)
 
-        out = inflow.inflow_rhs(c, lam, body, rates, omega, c.RHO, lam_int=lam_int)
+        out = inflow.inflow_rhs(c, lam, body_rot, rates, omega, c.RHO, lam_int=lam_int)
         force_body = out["hub_forces"].sum(axis=0)
         torque = np.cross(c.HUB_POS, out["hub_forces"]).sum(axis=0) + out["hub_moments"].sum(axis=0)
         torque[2] = np.sum(c.ROTOR_DIR * out["q_aero"])
